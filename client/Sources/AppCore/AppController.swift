@@ -942,8 +942,8 @@ public final class AppController {
         guard ["youtube.com", "www.youtube.com", "m.youtube.com"].contains(host) else {
             return false
         }
-        if components.path == "/playlist" || components.path == "/playlist/" {
-            return !(components.queryItems?.first(where: { $0.name == "list" })?.value?.isEmpty ?? true)
+        if Self.isValidYouTubePlaylistURL(value) {
+            return true
         }
         let parts = components.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         guard let first = parts.first else {
@@ -956,5 +956,29 @@ public final class AppController {
             return parts.count == 2 || (parts.count == 3 && parts[2] == "videos")
         }
         return false
+    }
+
+    nonisolated public static func isValidYouTubePlaylistURL(_ value: String) -> Bool {
+        guard let components = URLComponents(string: value),
+              let host = components.host?.lowercased(),
+              let scheme = components.scheme?.lowercased()
+        else {
+            return false
+        }
+        guard ["http", "https"].contains(scheme),
+              ["youtube.com", "www.youtube.com", "m.youtube.com"].contains(host)
+        else {
+            return false
+        }
+        if components.user != nil || components.password != nil {
+            return false
+        }
+        if let port = components.port, ![80, 443].contains(port) {
+            return false
+        }
+        guard components.path == "/playlist" || components.path == "/playlist/" else {
+            return false
+        }
+        return !(components.queryItems?.first(where: { $0.name == "list" })?.value?.isEmpty ?? true)
     }
 }

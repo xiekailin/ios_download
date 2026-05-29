@@ -102,6 +102,27 @@ class YouTubeChannelScanService:
         )
 
     def _run_channel_scan(self, normalized_url: str, *, max_items: int, start_index: int) -> list[dict[str, Any]]:
+        if _is_youtube_playlist_url(normalized_url):
+            return self._run_playlist_scan(normalized_url)
+        return self._run_paginated_channel_scan(normalized_url, max_items=max_items, start_index=start_index)
+
+    def _run_playlist_scan(self, normalized_url: str) -> list[dict[str, Any]]:
+        command = [
+            *self._settings.yt_dlp_command,
+            "--ignore-config",
+            "--flat-playlist",
+            "--dump-json",
+            "--skip-download",
+            "--no-warnings",
+            *self._settings.ytdlp_proxy_args,
+            *self._settings.youtube_runtime_args(normalized_url, allow_channel=True),
+            *self._settings.youtube_cookie_retry_args(normalized_url, allow_channel=True),
+            "--",
+            normalized_url,
+        ]
+        return self._run_scan_command(command, normalized_url)
+
+    def _run_paginated_channel_scan(self, normalized_url: str, *, max_items: int, start_index: int) -> list[dict[str, Any]]:
         end_index = start_index + max_items - 1
         command = [
             *self._settings.yt_dlp_command,
@@ -117,6 +138,9 @@ class YouTubeChannelScanService:
             "--",
             normalized_url,
         ]
+        return self._run_scan_command(command, normalized_url)
+
+    def _run_scan_command(self, command: list[str], normalized_url: str) -> list[dict[str, Any]]:
         result = self._run(command)
         if result.returncode != 0:
             error_text = _redact_error_text(extract_ytdlp_error_text(result.stdout, result.stderr))
@@ -155,7 +179,7 @@ class YouTubeChannelScanService:
             video_id=video_id,
             url=url,
             title=_string_value(payload.get("title")),
-            thumbnail_url=_string_value(payload.get("thumbnail")),
+            thumbnail_url=_thumbnail_url(payload),
             duration_seconds=_number_value(payload.get("duration")),
             upload_date=_string_value(payload.get("upload_date")),
             availability=availability,
@@ -176,6 +200,11 @@ class YouTubeChannelScanService:
         if artifact is None or artifact.job_id != completed_job.id:
             return None
         return artifact
+
+
+def _is_youtube_playlist_url(url: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.path.rstrip("/") == "/playlist" and bool(dict(parse_qsl(parsed.query, keep_blank_values=True)).get("list"))
 
 
 def normalize_youtube_channel_url(raw_url: str) -> str:
@@ -281,6 +310,22 @@ def _number_value(value: Any) -> float | None:
         return None
     if isinstance(value, int | float):
         return float(value)
+    return None
+
+
+def _thumbnail_url(payload: dict[str, Any]) -> str | None:
+    direct = _string_value(payload.get("thumbnail"))
+    if direct:
+        return direct
+    thumbnails = payload.get("thumbnails")
+    if not isinstance(thumbnails, list):
+        return None
+    for thumbnail in reversed(thumbnails):
+        if not isinstance(thumbnail, dict):
+            continue
+        url = _string_value(thumbnail.get("url"))
+        if url:
+            return url
     return None
 
 

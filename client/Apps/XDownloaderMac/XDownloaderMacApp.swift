@@ -1277,6 +1277,16 @@ struct XDownloaderMacApp: App {
         }
     }
 
+    private var youtubeMemberScanButtonTitle: String {
+        if store.isYouTubeChannelScanning {
+            return "扫描中…"
+        }
+        if AppController.isValidYouTubePlaylistURL(store.youtubeChannelDraftURL.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return "扫描全部"
+        }
+        return "扫描首批"
+    }
+
     private func scanNextYouTubeChannelMemberVideos() {
         Task {
             _ = await controller.scanNextYouTubeChannelMemberVideos(store: store)
@@ -1653,7 +1663,7 @@ struct XDownloaderMacApp: App {
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.large)
                     Button(action: scanYouTubeChannelMemberVideos) {
-                        Label(store.isYouTubeChannelScanning ? "扫描中…" : "扫描首批", systemImage: "magnifyingglass")
+                        Label(youtubeMemberScanButtonTitle, systemImage: "magnifyingglass")
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(store.isYouTubeChannelScanning || store.backendHealthStatus == .unhealthy)

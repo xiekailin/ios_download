@@ -227,9 +227,34 @@ class YouTubeChannelScanTests(unittest.TestCase):
 
     def test_scan_member_videos_accepts_playlist_url(self) -> None:
         self.container.settings.youtube_cookies_from_browser = "chrome"
+        stdout = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "id": "TkORs79p-es",
+                        "title": "会员视频",
+                        "availability": "subscriber_only",
+                        "duration": 734,
+                        "channel": "脑洞乌托邦",
+                        "uploader_id": "@NDWTB",
+                        "thumbnails": [
+                            {"url": "https://example.com/small.jpg", "width": 120},
+                            {"url": "https://example.com/large.jpg", "width": 320},
+                        ],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "id": "public12345",
+                        "title": "公开视频",
+                        "availability": "public",
+                    }
+                ),
+            ]
+        )
         with patch(
             "app.services.youtube_channel_scan.subprocess.run",
-            return_value=subprocess.CompletedProcess(args=["yt-dlp"], returncode=0, stdout="", stderr=""),
+            return_value=subprocess.CompletedProcess(args=["yt-dlp"], returncode=0, stdout=stdout, stderr=""),
         ) as run_mock:
             response = self.client.post(
                 "/api/v1/youtube/channel/member-videos/scan",
@@ -246,8 +271,12 @@ class YouTubeChannelScanTests(unittest.TestCase):
             response.json()["data"]["normalized_url"],
             "https://www.youtube.com/playlist?list=PL92jZA0e50yaGRfDwFOiV1YCbYqvsu6e4",
         )
+        self.assertEqual(response.json()["data"]["scanned_count"], 2)
+        self.assertEqual(response.json()["data"]["member_only_count"], 1)
+        self.assertEqual(response.json()["data"]["items"][0]["thumbnail_url"], "https://example.com/large.jpg")
         command = run_mock.call_args.args[0]
-        self.assertEqual(command[command.index("--playlist-items") + 1], "21:50")
+        self.assertIn("--flat-playlist", command)
+        self.assertNotIn("--playlist-items", command)
         self.assertEqual(command[-1], "https://www.youtube.com/playlist?list=PL92jZA0e50yaGRfDwFOiV1YCbYqvsu6e4")
         self.assertIn("--cookies-from-browser", command)
 

@@ -96,6 +96,18 @@ private func makeJob(id: String, sourceURL: String = "https://x.com/demo/status/
         #expect(store.youtubeChannelScanNextStartIndex == 3)
         #expect(store.youtubeChannelScanReachedEnd)
         #expect(store.youtubeChannelScanErrorMessage == "扫描失败")
+        let playlistResult = YouTubeChannelMemberVideosScanResult(
+            sourceURL: "https://www.youtube.com/playlist?list=PL92jZA0e50yaGRfDwFOiV1YCbYqvsu6e4",
+            normalizedURL: "https://www.youtube.com/playlist?list=PL92jZA0e50yaGRfDwFOiV1YCbYqvsu6e4",
+            channelID: "channel-1",
+            channelTitle: "脑洞乌托邦",
+            scannedCount: 225,
+            memberOnlyCount: 220,
+            items: []
+        )
+        store.applyYouTubeChannelScanResult(playlistResult, startIndex: 1, maxItems: 20, append: false)
+        #expect(store.youtubeChannelScanNextStartIndex == 226)
+        #expect(store.youtubeChannelScanReachedEnd)
         store.setYouTubeChannelScanning(false)
         store.setYouTubeChannelScanError(nil)
         #expect(!store.isYouTubeChannelScanning)

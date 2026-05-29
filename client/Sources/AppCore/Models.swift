@@ -341,6 +341,11 @@ public struct YouTubeChannelMemberVideosScanResult: Codable, Sendable, Equatable
             items: mergedItems
         )
     }
+
+    public var isYouTubePlaylist: Bool {
+        guard let components = URLComponents(string: normalizedURL) else { return false }
+        return components.path == "/playlist" && !(components.queryItems?.first(where: { $0.name == "list" })?.value?.isEmpty ?? true)
+    }
 }
 
 public struct DeleteHistoryResult: Codable, Sendable, Equatable {

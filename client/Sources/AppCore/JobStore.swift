@@ -96,7 +96,7 @@ public final class JobStore {
             youtubeChannelScanResult = result
         }
         youtubeChannelScanNextStartIndex = startIndex + result.scannedCount
-        youtubeChannelScanReachedEnd = result.scannedCount < maxItems
+        youtubeChannelScanReachedEnd = result.isYouTubePlaylist || result.scannedCount < maxItems
     }
 
     public func setYouTubeChannelScanError(_ message: String?) {
