@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+from pathlib import Path
 import re
 import subprocess
 from typing import Any, Callable
@@ -10,10 +11,14 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from app.core.config import Settings
 from app.core.errors import ProviderAppError, ProviderUnavailableError, ValidationAppError
 from app.core.ytdlp_errors import extract_ytdlp_error_text, ytdlp_safe_error_text, ytdlp_user_message
-from app.domain.models import Artifact, Device, Job, JobType
+from app.domain.models import Artifact, Device, Job, JobType, Platform
 from app.services.repositories import ArtifactRepository, JobRepository
 from app.services.url_tools import normalize_source_url
 
+_ARTIFACT_COPY_SUFFIX_RE = re.compile(r" \(\d+\)$")
+_ARTIFACT_INVALID_CHARS_RE = re.compile(r"[\x00-\x1f\\/:*?\"<>|]+")
+_ARTIFACT_WHITESPACE_RE = re.compile(r"\s+")
+_LOCAL_VIDEO_EXTENSIONS = frozenset({"mp4", "mov", "webm", "m4v"})
 _MEMBER_ONLY_AVAILABILITY = frozenset({"subscriber_only"})
 _YOUTUBE_CHANNEL_PREFIXES = ("/@", "/channel/", "/c/", "/user/")
 _YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com"}
@@ -78,6 +83,7 @@ class YouTubeChannelScanService:
         channel_id: str | None = None
         channel_title: str | None = None
         scanned_count = 0
+        local_video_files = self._local_video_files() if device.platform == Platform.MACOS and not self._settings.cloud_mode else {}
 
         for payload in payloads:
             video_id = _string_value(payload.get("id"))
@@ -89,7 +95,15 @@ class YouTubeChannelScanService:
             availability = _string_value(payload.get("availability")) or ""
             if availability not in _MEMBER_ONLY_AVAILABILITY:
                 continue
-            items.append(self._member_video_from_payload(payload, device=device, video_id=video_id, availability=availability))
+            items.append(
+                self._member_video_from_payload(
+                    payload,
+                    device=device,
+                    video_id=video_id,
+                    availability=availability,
+                    local_video_files=local_video_files,
+                )
+            )
 
         return YouTubeChannelMemberVideosScan(
             source_url=channel_url,
@@ -168,6 +182,7 @@ class YouTubeChannelScanService:
         device: Device,
         video_id: str,
         availability: str,
+        local_video_files: dict[str, Path],
     ) -> YouTubeChannelMemberVideo:
         url = f"https://www.youtube.com/watch?v={video_id}"
         normalized_url = normalize_source_url(url)
@@ -175,6 +190,18 @@ class YouTubeChannelScanService:
         completed_job = self._jobs.get_latest_completed_for_device_url(device.id, normalized_url, job_type=JobType.DOWNLOAD)
         artifact = self._completed_artifact(completed_job)
         existing_local_path = self._local_artifact_path(artifact.storage_path, device) if artifact is not None else None
+        existing_file_path = self._matching_local_video_file(payload, local_video_files) if existing_local_path is None else None
+        existing_artifact_id = artifact.id if artifact is not None and existing_local_path is not None else None
+        existing_file_name = (
+            artifact.file_name
+            if artifact is not None and existing_local_path is not None
+            else existing_file_path.name if existing_file_path is not None else None
+        )
+        resolved_existing_local_path = (
+            existing_local_path
+            if existing_local_path is not None
+            else str(existing_file_path) if existing_file_path is not None else None
+        )
         return YouTubeChannelMemberVideo(
             video_id=video_id,
             url=url,
@@ -187,10 +214,10 @@ class YouTubeChannelScanService:
             uploader_id=_string_value(payload.get("uploader_id")),
             active_job_id=active_job.id if active_job is not None else None,
             completed_job_id=completed_job.id if completed_job is not None else None,
-            existing_artifact_id=artifact.id if artifact is not None else None,
-            existing_file_name=artifact.file_name if artifact is not None else None,
-            existing_local_path=existing_local_path,
-            can_reuse_existing=existing_local_path is not None,
+            existing_artifact_id=existing_artifact_id,
+            existing_file_name=existing_file_name,
+            existing_local_path=resolved_existing_local_path,
+            can_reuse_existing=resolved_existing_local_path is not None,
         )
 
     def _completed_artifact(self, completed_job: Job | None) -> Artifact | None:
@@ -200,6 +227,40 @@ class YouTubeChannelScanService:
         if artifact is None or artifact.job_id != completed_job.id:
             return None
         return artifact
+
+    def _local_video_files(self) -> dict[str, Path]:
+        videos_dir = (self._settings.artifacts_dir / "Videos").resolve()
+        artifacts_root = self._settings.artifacts_dir.resolve()
+        try:
+            videos_dir.relative_to(artifacts_root)
+        except ValueError:
+            return {}
+        if not videos_dir.exists() or not videos_dir.is_dir():
+            return {}
+
+        files: dict[str, Path] = {}
+        for path in videos_dir.iterdir():
+            if path.is_symlink() or not path.is_file():
+                continue
+            resolved_path = path.resolve()
+            try:
+                resolved_path.relative_to(videos_dir)
+            except ValueError:
+                continue
+            ext = path.suffix.lstrip(".").lower()
+            if ext not in _LOCAL_VIDEO_EXTENSIONS:
+                continue
+            stem = _ARTIFACT_COPY_SUFFIX_RE.sub("", path.stem)
+            key = _artifact_stem_key(stem)
+            if key and key not in files:
+                files[key] = resolved_path
+        return files
+
+    def _matching_local_video_file(self, payload: dict[str, Any], local_video_files: dict[str, Path]) -> Path | None:
+        title = _string_value(payload.get("title"))
+        if title is None:
+            return None
+        return local_video_files.get(_artifact_stem_key(title))
 
 
 def _is_youtube_playlist_url(url: str) -> bool:
@@ -327,6 +388,12 @@ def _thumbnail_url(payload: dict[str, Any]) -> str | None:
         if url:
             return url
     return None
+
+
+def _artifact_stem_key(title: str | None) -> str:
+    cleaned = _ARTIFACT_INVALID_CHARS_RE.sub(" ", title or "")
+    cleaned = _ARTIFACT_WHITESPACE_RE.sub(" ", cleaned).strip(" .")
+    return (cleaned[:120].rstrip(" .") or "").casefold()
 
 
 def _redact_error_text(value: str) -> str:

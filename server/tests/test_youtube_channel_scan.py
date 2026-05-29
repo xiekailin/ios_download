@@ -227,12 +227,16 @@ class YouTubeChannelScanTests(unittest.TestCase):
 
     def test_scan_member_videos_accepts_playlist_url(self) -> None:
         self.container.settings.youtube_cookies_from_browser = "chrome"
+        videos_dir = self.container.settings.artifacts_dir / "Videos"
+        videos_dir.mkdir(parents=True)
+        existing_path = videos_dir / "会员 视频.mp4"
+        existing_path.write_bytes(b"video")
         stdout = "\n".join(
             [
                 json.dumps(
                     {
                         "id": "TkORs79p-es",
-                        "title": "会员视频",
+                        "title": "会员? 视频",
                         "availability": "subscriber_only",
                         "duration": 734,
                         "channel": "脑洞乌托邦",
@@ -274,11 +278,53 @@ class YouTubeChannelScanTests(unittest.TestCase):
         self.assertEqual(response.json()["data"]["scanned_count"], 2)
         self.assertEqual(response.json()["data"]["member_only_count"], 1)
         self.assertEqual(response.json()["data"]["items"][0]["thumbnail_url"], "https://example.com/large.jpg")
+        self.assertTrue(response.json()["data"]["items"][0]["can_reuse_existing"])
+        self.assertEqual(response.json()["data"]["items"][0]["existing_file_name"], "会员 视频.mp4")
+        self.assertEqual(response.json()["data"]["items"][0]["existing_local_path"], str(existing_path.resolve()))
         command = run_mock.call_args.args[0]
         self.assertIn("--flat-playlist", command)
         self.assertNotIn("--playlist-items", command)
         self.assertEqual(command[-1], "https://www.youtube.com/playlist?list=PL92jZA0e50yaGRfDwFOiV1YCbYqvsu6e4")
         self.assertIn("--cookies-from-browser", command)
+
+    def test_scan_member_videos_marks_local_files_across_video_extensions(self) -> None:
+        videos_dir = self.container.settings.artifacts_dir / "Videos"
+        videos_dir.mkdir(parents=True)
+        expected_files = [
+            videos_dir / "会员 A.mp4",
+            videos_dir / "会员 B.MOV",
+            videos_dir / "会员 C.webm",
+            videos_dir / "会员 D (1).m4v",
+        ]
+        for path in expected_files:
+            path.write_bytes(b"video")
+        (videos_dir / "会员 E.mp3").write_bytes(b"audio")
+        outside_path = self.container.settings.artifacts_dir / "outside.mp4"
+        outside_path.write_bytes(b"video")
+        (videos_dir / "会员 F.mp4").symlink_to(outside_path)
+        stdout = "\n".join(
+            json.dumps({"id": f"member{index:05d}", "title": title, "availability": "subscriber_only"})
+            for index, title in enumerate(["会员 A", "会员 B", "会员 C", "会员 D", "会员 E", "会员 F"], start=1)
+        )
+        with patch(
+            "app.services.youtube_channel_scan.subprocess.run",
+            return_value=subprocess.CompletedProcess(args=["yt-dlp"], returncode=0, stdout=stdout, stderr=""),
+        ):
+            response = self.client.post(
+                "/api/v1/youtube/channel/member-videos/scan",
+                headers=self.auth_headers(),
+                json={"url": "https://www.youtube.com/playlist?list=PL92jZA0e50yaGRfDwFOiV1YCbYqvsu6e4", "max_items": 30},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        items = {item["title"]: item for item in response.json()["data"]["items"]}
+        for path in expected_files:
+            title = path.stem.removesuffix(" (1)")
+            self.assertTrue(items[title]["can_reuse_existing"])
+            self.assertEqual(items[title]["existing_file_name"], path.name)
+            self.assertEqual(items[title]["existing_local_path"], str(path.resolve()))
+        self.assertFalse(items["会员 E"]["can_reuse_existing"])
+        self.assertFalse(items["会员 F"]["can_reuse_existing"])
 
     def test_scan_member_videos_maps_ytdlp_error_without_leaking_cookie(self) -> None:
         with patch(

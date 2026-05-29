@@ -83,6 +83,7 @@ private func makeJob(id: String, sourceURL: String = "https://x.com/demo/status/
     )
     await MainActor.run {
         #expect(!store.isYouTubeChannelScanning)
+        #expect(store.youtubeChannelDraftURL == JobStore.defaultYouTubeMemberPlaylistURL)
         store.youtubeChannelDraftURL = "https://www.youtube.com/@NDWTB/videos"
         store.setYouTubeChannelScanning(true)
         store.setLoading(true)

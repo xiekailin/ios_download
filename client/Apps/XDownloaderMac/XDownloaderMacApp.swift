@@ -1277,6 +1277,14 @@ struct XDownloaderMacApp: App {
         }
     }
 
+    private func presentYouTubeMemberScanPanel() {
+        if store.youtubeChannelDraftURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            store.youtubeChannelDraftURL = JobStore.defaultYouTubeMemberPlaylistURL
+        }
+        isYouTubeChannelScanPanelPresented = true
+        scanYouTubeChannelMemberVideos()
+    }
+
     private var youtubeMemberScanButtonTitle: String {
         if store.isYouTubeChannelScanning {
             return "扫描中…"
@@ -1659,7 +1667,7 @@ struct XDownloaderMacApp: App {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 HStack(spacing: 8) {
-                    TextField("https://www.youtube.com/playlist?list=...", text: $store.youtubeChannelDraftURL)
+                    TextField(JobStore.defaultYouTubeMemberPlaylistURL, text: $store.youtubeChannelDraftURL)
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.large)
                     Button(action: scanYouTubeChannelMemberVideos) {
@@ -2088,7 +2096,7 @@ struct XDownloaderMacApp: App {
                     .accessibilityLabel("设置")
 
                     Button {
-                        isYouTubeChannelScanPanelPresented = true
+                        presentYouTubeMemberScanPanel()
                     } label: {
                         Label("扫描会员视频", systemImage: "person.crop.rectangle.stack")
                             .labelStyle(.iconOnly)

@@ -4,6 +4,7 @@ import Observation
 @MainActor
 @Observable
 public final class JobStore {
+    public static let defaultYouTubeMemberPlaylistURL = "https://www.youtube.com/playlist?list=PL92jZA0e50yaGRfDwFOiV1YCbYqvsu6e4"
     private static let localJobPreservationInterval: TimeInterval = 10
     private var localInsertionDates: [Job.ID: Date] = [:]
     public private(set) var jobs: [Job] = []
@@ -11,7 +12,7 @@ public final class JobStore {
     public var settings: AppSettings
     public var draftURL: String = ""
     public var batchDraftText: String = ""
-    public var youtubeChannelDraftURL: String = ""
+    public var youtubeChannelDraftURL: String = JobStore.defaultYouTubeMemberPlaylistURL
     public var isLoading = false
     public private(set) var isYouTubeChannelScanning = false
     public var errorMessage: String?
