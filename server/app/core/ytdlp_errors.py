@@ -20,6 +20,12 @@ def is_ytdlp_login_required(error_text: str) -> bool:
             "not a bot",
             "confirm your age",
             "inappropriate for some users",
+            "channel's members",
+            "join this channel",
+            "members-only",
+            "members only",
+            "subscriber-only",
+            "subscriber only",
         )
     )
 

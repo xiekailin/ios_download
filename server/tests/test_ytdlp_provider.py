@@ -26,6 +26,8 @@ class YtDlpProviderTests(unittest.TestCase):
             "login required to confirm your age",
             "please use --cookies-from-browser",
             "This video may be inappropriate for some users",
+            "This video is available to this channel's members on level: 小烏鐵粉團",
+            "Join this channel to get access to members-only content",
         ]
         non_login_errors = [
             "requested format not available",
@@ -397,6 +399,36 @@ class YtDlpProviderTests(unittest.TestCase):
         self.assertIn("chrome", retry_command)
         self.assertEqual(retry_command.count("--cookies-from-browser"), 1)
         self.assertNotIn("--remote-components", retry_command)
+
+    def test_extract_retries_youtube_member_only_error_with_chrome_cookie(self) -> None:
+        settings = Settings(
+            provider_timeout_seconds=5,
+            youtube_cookies_file=Path("/tmp/missing-xdl-youtube-cookies.txt"),
+            youtube_cookies_from_browser="chrome",
+            youtube_cookies_disabled=False,
+        )
+        provider = YtDlpProvider(settings)
+        payload = {"title": "demo", "webpage_url": "https://www.youtube.com/watch?v=TkORs79p-es", "ext": "mp4"}
+
+        with patch(
+            "app.extractors.ytdlp_provider.subprocess.run",
+            side_effect=[
+                subprocess.CompletedProcess(
+                    args=["yt-dlp"],
+                    returncode=1,
+                    stdout="",
+                    stderr="ERROR: [youtube] TkORs79p-es: This video is available to this channel's members on level: 小烏鐵粉團",
+                ),
+                subprocess.CompletedProcess(args=["yt-dlp"], returncode=0, stdout=json.dumps(payload), stderr=""),
+            ],
+        ) as run_mock:
+            extracted = provider.extract("https://www.youtube.com/watch?v=TkORs79p-es")
+
+        self.assertEqual(extracted.delivery_mode, DeliveryMode.DELEGATE_YTDLP)
+        self.assertEqual(run_mock.call_count, 2)
+        retry_command = run_mock.call_args_list[1].args[0]
+        self.assertIn("--cookies-from-browser", retry_command)
+        self.assertIn("chrome", retry_command)
 
     def test_extract_retries_youtube_login_error_with_uploaded_cookie_file(self) -> None:
         cookie_path = Path(self.provider._settings.database_path).parent / "youtube" / "cookies.txt"
