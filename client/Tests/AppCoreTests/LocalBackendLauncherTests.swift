@@ -771,6 +771,7 @@ struct LocalBackendLauncherTests {
     let environment = LocalBackendLauncher.defaultEnvironment(
         currentEnvironment: [
             "XDL_YTDLP_PROXY": " http://127.0.0.1:7897 ",
+            "all_proxy": "socks5://127.0.0.1:7897",
             "NO_PROXY": "localhost,127.0.0.1",
         ],
         systemProxyURL: "http://system.proxy:8080"
@@ -780,6 +781,7 @@ struct LocalBackendLauncherTests {
     #expect(environment["HTTP_PROXY"] == "http://127.0.0.1:7897")
     #expect(environment["HTTPS_PROXY"] == "http://127.0.0.1:7897")
     #expect(environment["ALL_PROXY"] == "http://127.0.0.1:7897")
+    #expect(environment["all_proxy"] == "http://127.0.0.1:7897")
     #expect(environment["NO_PROXY"] == "localhost,127.0.0.1")
     #expect(environment["no_proxy"] == "localhost,127.0.0.1")
 }

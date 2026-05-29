@@ -54,6 +54,8 @@ _DELEGATE_RETRYABLE_ERROR_MARKERS = (
     "connection reset",
     "connection aborted",
     "connection refused",
+    "aria2c exited",
+    "external downloader exited",
     "remote end closed connection",
     "temporary failure",
     "temporarily unavailable",
@@ -448,8 +450,7 @@ class DownloadJobWorker:
                     self._record_strategy_event(job_id, "平台限流，已自动降速并切换保守下载策略重试")
                     continue
                 if (
-                    self._settings.performance_mode == "auto"
-                    and not did_fallback_for_downloader
+                    not did_fallback_for_downloader
                     and self._has_external_downloader(retry_command)
                 ):
                     retry_command = self._without_external_downloader(retry_command)
@@ -632,19 +633,10 @@ class DownloadJobWorker:
 
     def _external_downloader_args(self, downloader: str) -> str:
         if self._settings.ytdlp_external_downloader_args:
-            return self._with_external_downloader_proxy_args(self._settings.ytdlp_external_downloader_args, downloader)
+            return self._settings.ytdlp_external_downloader_args
         if self._settings.ytdlp_external_downloader.strip().lower() == "auto" and Path(downloader).name == "aria2c":
-            return self._with_external_downloader_proxy_args(_ARIA2C_DEFAULT_DOWNLOADER_ARGS, downloader)
-        return self._with_external_downloader_proxy_args("", downloader)
-
-    def _with_external_downloader_proxy_args(self, downloader_args: str, downloader: str) -> str:
-        if not self._settings.ytdlp_proxy or Path(downloader).name != "aria2c":
-            return downloader_args
-        if "--all-proxy" in downloader_args:
-            return downloader_args
-        if not downloader_args:
-            return f"aria2c:--all-proxy={self._settings.ytdlp_proxy}"
-        return f"{downloader_args} --all-proxy={self._settings.ytdlp_proxy}"
+            return _ARIA2C_DEFAULT_DOWNLOADER_ARGS
+        return ""
 
     def _delegate_ffmpeg_postprocessor_args(self, *, audio_only: bool) -> list[str]:
         postprocessor = "ExtractAudio+ffmpeg" if audio_only else "Merger+ffmpeg"
@@ -748,6 +740,9 @@ class DownloadJobWorker:
         if captured_reader_error is not None:
             raise DownloadAppError("yt-dlp progress parsing failed") from captured_reader_error
         if return_code != 0:
+            diagnostic_message = self._delegate_diagnostic_message(captured_output_lines)
+            if diagnostic_message:
+                self._jobs.create_event(job_id, level="error", event_type="diagnostic", message=diagnostic_message)
             error_text = self._delegate_error_message(captured_output_lines) or "yt-dlp delegated download failed"
             raise DownloadAppError(ytdlp_safe_error_text(error_text), ytdlp_user_message(error_text))
 
@@ -1012,6 +1007,21 @@ class DownloadJobWorker:
                 continue
             return line.strip()
         return ""
+
+    def _delegate_diagnostic_message(self, lines: list[str]) -> str:
+        noise_prefixes = ("[download]", "[info]", "[youtube]", "[Merger]", "[Metadata]", "[VideoRemuxer]", "[ExtractAudio]")
+        diagnostics: list[str] = []
+        for line in lines:
+            cleaned = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+            if not cleaned or cleaned.startswith(noise_prefixes):
+                continue
+            if len(cleaned) > 500:
+                cleaned = f"{cleaned[:500]}..."
+            diagnostics.append(cleaned)
+        if not diagnostics:
+            return ""
+        message = "\n".join(diagnostics[-12:])
+        return message[:3000]
 
     def _terminate_delegate_process(self, process: subprocess.Popen[str]) -> None:
         try:

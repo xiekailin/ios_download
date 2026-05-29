@@ -2537,6 +2537,46 @@ class AppTests(unittest.TestCase):
         self.assertNotIn("--downloader", commands[1])
         self.assertNotIn("--downloader-args", commands[1])
 
+    def test_delegate_download_retries_aria2c_error_with_builtin_downloader(self) -> None:
+        self.container.settings.performance_mode = "performance"
+        worker = DownloadJobWorker(
+            settings=self.container.settings,
+            jobs=self.container.job_service._repository,
+            artifacts=self.container.artifact_service._artifacts,
+            selector=self.container.job_service._runner.worker._selector,
+        )
+        commands: list[list[str]] = []
+
+        def fake_run_once(*, job_id: str, command: list[str], source_url: str) -> None:
+            commands.append(command)
+            if len(commands) == 1:
+                raise DownloadAppError("aria2c exited with code 1", "下载视频失败，请稍后重试。")
+
+        command = [
+            "yt-dlp",
+            "--proxy",
+            "http://127.0.0.1:7897",
+            "--downloader",
+            "aria2c",
+            "--downloader-args",
+            "aria2c:-x 8 -s 8 -k 1M --all-proxy=http://127.0.0.1:7897",
+            "--",
+            "https://www.youtube.com/watch?v=v5jvDD-zNcc",
+        ]
+
+        with patch.object(worker, "_raise_if_job_canceled", return_value=None):
+            with patch.object(worker, "_run_delegate_download_once", side_effect=fake_run_once):
+                worker._run_delegate_download_with_retries(
+                    job_id="job-1",
+                    command=command,
+                    source_url="https://www.youtube.com/watch?v=v5jvDD-zNcc",
+                )
+
+        self.assertEqual(len(commands), 2)
+        self.assertIn("--proxy", commands[1])
+        self.assertNotIn("--downloader", commands[1])
+        self.assertNotIn("--downloader-args", commands[1])
+
     def test_delegate_download_fails_after_timeout_retries_are_exhausted(self) -> None:
         worker = DownloadJobWorker(
             settings=self.container.settings,
@@ -4334,6 +4374,10 @@ class AppTests(unittest.TestCase):
         self.assertEqual(updated.status, JobStatus.FAILED)
         self.assertEqual(updated.error_code, "download_error")
         self.assertEqual(updated.error_message, "HTTP Error 503: Service Unavailable")
+        events = self.container.job_service.list_events(job.id, limit=20)
+        diagnostic_events = [event for event in events if event.event_type == "diagnostic"]
+        self.assertTrue(diagnostic_events)
+        self.assertIn("HTTP Error 503", diagnostic_events[-1].message)
         self.assertFalse((artifacts_dir / f"{job.id}.part").exists())
 
     def test_worker_does_not_retry_delegate_temporary_error_after_cancellation(self) -> None:
@@ -4899,12 +4943,13 @@ class AppTests(unittest.TestCase):
 
         self.assertEqual(command[command.index("--proxy") + 1], "http://127.0.0.1:7897")
         downloader_args = command[command.index("--downloader-args") + 1]
-        self.assertEqual(downloader_args, "aria2c:-x 8 -s 8 -k 1M --all-proxy=http://127.0.0.1:7897")
+        self.assertEqual(downloader_args, "aria2c:-x 8 -s 8 -k 1M")
+        self.assertNotIn("--all-proxy", downloader_args)
 
-    def test_worker_delegate_download_does_not_duplicate_aria2c_proxy_arg(self) -> None:
+    def test_worker_delegate_download_preserves_custom_aria2c_args(self) -> None:
         self.container.settings.ytdlp_proxy = "http://127.0.0.1:7897"
         self.container.settings.ytdlp_external_downloader = "aria2c"
-        self.container.settings.ytdlp_external_downloader_args = "aria2c:-x 8 --all-proxy=http://127.0.0.1:7897"
+        self.container.settings.ytdlp_external_downloader_args = "aria2c:-x 8 -s 8 -k 1M"
         worker = DownloadJobWorker(
             settings=self.container.settings,
             jobs=self.container.job_service._repository,
@@ -4922,7 +4967,7 @@ class AppTests(unittest.TestCase):
         )
 
         downloader_args = command[command.index("--downloader-args") + 1]
-        self.assertEqual(downloader_args.count("--all-proxy"), 1)
+        self.assertEqual(downloader_args, "aria2c:-x 8 -s 8 -k 1M")
 
     def test_worker_delegate_download_auto_external_downloader_uses_aria2c_when_available(self) -> None:
         self.container.settings.ytdlp_external_downloader = "auto"

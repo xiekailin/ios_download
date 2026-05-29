@@ -407,7 +407,7 @@ public struct LocalBackendLauncher: Sendable {
         if let proxyURL = resolvedDownloadProxyURL(currentEnvironment: currentEnvironment, systemProxyURL: systemProxyURL) {
             environment["XDL_YTDLP_PROXY"] = proxyURL
             for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
-                environment[key] = nonEmpty(currentEnvironment[key]) ?? proxyURL
+                environment[key] = proxyURL
             }
             let noProxy = nonEmpty(currentEnvironment["NO_PROXY"])
                 ?? nonEmpty(currentEnvironment["no_proxy"])
