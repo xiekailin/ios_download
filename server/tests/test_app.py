@@ -70,6 +70,7 @@ class AppTests(unittest.TestCase):
         os.environ.pop("XDL_DIRECT_DOWNLOAD_SEGMENT_MIN_BYTES", None)
         os.environ.pop("XDL_DIRECT_DOWNLOAD_SEGMENT_SIZE", None)
         os.environ.pop("XDL_DOWNLOAD_RATE_LIMIT", None)
+        os.environ.pop("XDL_YTDLP_PROXY", None)
         os.environ.pop("XDL_YTDLP_EXTERNAL_DOWNLOADER", None)
         os.environ.pop("XDL_YTDLP_EXTERNAL_DOWNLOADER_ARGS", None)
         os.environ.pop("XDL_QUEUE_NIGHT_DOWNLOAD_ENABLED", None)
@@ -109,6 +110,7 @@ class AppTests(unittest.TestCase):
     def test_health_returns_youtube_cookie_runtime_state(self) -> None:
         self.container.settings.youtube_cookies_from_browser = "chrome"
         self.container.settings.youtube_cookies_disabled = True
+        self.container.settings.ytdlp_proxy = "http://127.0.0.1:7897"
 
         response = self.client.get("/api/v1/health?nonce=abc")
 
@@ -116,6 +118,7 @@ class AppTests(unittest.TestCase):
         data = response.json()["data"]
         self.assertEqual(data["youtube_cookies_from_browser"], "chrome")
         self.assertTrue(data["youtube_cookies_disabled"])
+        self.assertEqual(data["ytdlp_proxy"], "http://127.0.0.1:7897")
 
     def test_default_download_size_limit_allows_large_videos(self) -> None:
         self.assertGreaterEqual(Settings().download_max_bytes, 3 * 1024 * 1024 * 1024)
@@ -205,12 +208,15 @@ class AppTests(unittest.TestCase):
 
     def test_download_engine_accepts_rate_limit_and_external_downloader(self) -> None:
         os.environ["XDL_DOWNLOAD_RATE_LIMIT"] = "5M"
+        os.environ["XDL_YTDLP_PROXY"] = "http://127.0.0.1:7897"
         os.environ["XDL_YTDLP_EXTERNAL_DOWNLOADER"] = "aria2c"
         os.environ["XDL_YTDLP_EXTERNAL_DOWNLOADER_ARGS"] = "aria2c:-x 8 -s 8 -k 1M"
 
         settings = Settings.from_env()
 
         self.assertEqual(settings.download_rate_limit, "5M")
+        self.assertEqual(settings.ytdlp_proxy, "http://127.0.0.1:7897")
+        self.assertEqual(settings.ytdlp_proxy_args, ["--proxy", "http://127.0.0.1:7897"])
         self.assertEqual(settings.ytdlp_external_downloader, "aria2c")
         self.assertEqual(settings.ytdlp_external_downloader_args, "aria2c:-x 8 -s 8 -k 1M")
 
@@ -4870,6 +4876,53 @@ class AppTests(unittest.TestCase):
         self.assertEqual(command[command.index("--limit-rate") + 1], "5M")
         self.assertEqual(command[command.index("--downloader") + 1], "aria2c")
         self.assertEqual(command[command.index("--downloader-args") + 1], "aria2c:-x 8 -s 8 -k 1M")
+
+    def test_worker_delegate_download_adds_ytdlp_and_aria2c_proxy_flags(self) -> None:
+        self.container.settings.ytdlp_proxy = "http://127.0.0.1:7897"
+        self.container.settings.ytdlp_external_downloader = "aria2c"
+        self.container.settings.ytdlp_external_downloader_args = "aria2c:-x 8 -s 8 -k 1M"
+        worker = DownloadJobWorker(
+            settings=self.container.settings,
+            jobs=self.container.job_service._repository,
+            artifacts=self.container.artifact_service._artifacts,
+            selector=self.container.job_service._runner.worker._selector,
+            downloader=self.container.job_service._runner.worker._downloader,
+        )
+
+        command = worker._delegate_download_command(
+            source_url="https://www.youtube.com/watch?v=TkORs79p-es",
+            output_template=self.container.settings.artifacts_dir / "job-1.%(ext)s",
+            ffmpeg_location="/opt/homebrew/bin",
+            ext="mp4",
+            audio_only=False,
+        )
+
+        self.assertEqual(command[command.index("--proxy") + 1], "http://127.0.0.1:7897")
+        downloader_args = command[command.index("--downloader-args") + 1]
+        self.assertEqual(downloader_args, "aria2c:-x 8 -s 8 -k 1M --all-proxy=http://127.0.0.1:7897")
+
+    def test_worker_delegate_download_does_not_duplicate_aria2c_proxy_arg(self) -> None:
+        self.container.settings.ytdlp_proxy = "http://127.0.0.1:7897"
+        self.container.settings.ytdlp_external_downloader = "aria2c"
+        self.container.settings.ytdlp_external_downloader_args = "aria2c:-x 8 --all-proxy=http://127.0.0.1:7897"
+        worker = DownloadJobWorker(
+            settings=self.container.settings,
+            jobs=self.container.job_service._repository,
+            artifacts=self.container.artifact_service._artifacts,
+            selector=self.container.job_service._runner.worker._selector,
+            downloader=self.container.job_service._runner.worker._downloader,
+        )
+
+        command = worker._delegate_download_command(
+            source_url="https://www.youtube.com/watch?v=TkORs79p-es",
+            output_template=self.container.settings.artifacts_dir / "job-1.%(ext)s",
+            ffmpeg_location="/opt/homebrew/bin",
+            ext="mp4",
+            audio_only=False,
+        )
+
+        downloader_args = command[command.index("--downloader-args") + 1]
+        self.assertEqual(downloader_args.count("--all-proxy"), 1)
 
     def test_worker_delegate_download_auto_external_downloader_uses_aria2c_when_available(self) -> None:
         self.container.settings.ytdlp_external_downloader = "auto"

@@ -598,6 +598,37 @@ struct LocalBackendLauncherTests {
     #expect(!process.didTerminate)
 }
 
+@Test func localBackendLauncherDoesNotReuseBackendWithMismatchedYtDlpProxy() async throws {
+    let secret = "secret-1"
+    BackendHealthProtocolStub.requests = []
+    BackendHealthProtocolStub.responseStatusCode = 200
+    BackendHealthProtocolStub.responseError = nil
+    BackendHealthProtocolStub.handler = { request in
+        let nonce = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "nonce" })?.value ?? ""
+        let proof = LocalBackendLauncher.localProof(secret: secret, nonce: nonce)
+        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome","youtube_cookies_disabled":false,"ytdlp_proxy":""}}"#.utf8)
+    }
+    let process = MockBackendProcess()
+    let launcher = LocalBackendLauncher(
+        healthURL: URL(string: "http://127.0.0.1:1/api/v1/health")!,
+        executableURL: URL(fileURLWithPath: "/bin/echo"),
+        arguments: ["ok"],
+        environment: LocalBackendLauncher.defaultEnvironment(currentEnvironment: ["XDL_YTDLP_PROXY": "http://127.0.0.1:7897"]),
+        session: backendHealthSession(),
+        localSecret: secret,
+        startupAttempts: 1,
+        startupRetryDelay: .milliseconds(1),
+        startupTimeout: .milliseconds(10),
+        processFactory: { _, _, _ in process }
+    )
+
+    await #expect(throws: LocalBackendLauncherError.healthCheckTimedOut) {
+        _ = try await launcher.startIfNeeded()
+    }
+    #expect(BackendHealthProtocolStub.requests.contains { $0.url?.path == "/api/v1/health/shutdown" })
+    #expect(!process.didTerminate)
+}
+
 @Test func localBackendLauncherStartsOnlyOnceForConcurrentStartIfNeededCalls() async throws {
     BackendHealthProtocolStub.requests = []
     BackendHealthProtocolStub.responseStatusCode = 200
@@ -734,6 +765,36 @@ struct LocalBackendLauncherTests {
     #expect(environment["XDL_QUEUE_NIGHT_DOWNLOAD_ENABLED"] == "false")
     #expect(environment["XDL_QUEUE_NIGHT_START_HOUR"] == "23")
     #expect(environment["XDL_QUEUE_NIGHT_END_HOUR"] == "7")
+}
+
+@Test func localBackendLauncherInjectsExplicitYtDlpProxyOverride() {
+    let environment = LocalBackendLauncher.defaultEnvironment(
+        currentEnvironment: [
+            "XDL_YTDLP_PROXY": " http://127.0.0.1:7897 ",
+            "NO_PROXY": "localhost,127.0.0.1",
+        ],
+        systemProxyURL: "http://system.proxy:8080"
+    )
+
+    #expect(environment["XDL_YTDLP_PROXY"] == "http://127.0.0.1:7897")
+    #expect(environment["HTTP_PROXY"] == "http://127.0.0.1:7897")
+    #expect(environment["HTTPS_PROXY"] == "http://127.0.0.1:7897")
+    #expect(environment["ALL_PROXY"] == "http://127.0.0.1:7897")
+    #expect(environment["NO_PROXY"] == "localhost,127.0.0.1")
+    #expect(environment["no_proxy"] == "localhost,127.0.0.1")
+}
+
+@Test func localBackendLauncherBuildsProxyEnvironmentForSystemProxy() {
+    let environment = LocalBackendLauncher.defaultEnvironment(
+        currentEnvironment: [:],
+        systemProxyURL: "http://127.0.0.1:7897"
+    )
+
+    #expect(environment["XDL_YTDLP_PROXY"] == "http://127.0.0.1:7897")
+    #expect(environment["http_proxy"] == "http://127.0.0.1:7897")
+    #expect(environment["https_proxy"] == "http://127.0.0.1:7897")
+    #expect(environment["NO_PROXY"]?.contains("127.0.0.1") == true)
+    #expect(environment["NO_PROXY"]?.contains("localhost") == true)
 }
 
 @Test func localBackendLauncherResolvesAutomaticPerformanceSettings() {

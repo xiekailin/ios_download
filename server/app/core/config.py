@@ -182,6 +182,7 @@ class Settings:
     ytdlp_format_strategy: str = "balanced"
     ffmpeg_threads: int = 0
     download_rate_limit: str = ""
+    ytdlp_proxy: str = ""
     ytdlp_external_downloader: str = ""
     ytdlp_external_downloader_args: str = ""
     register_rate_limit: int = 5
@@ -195,6 +196,12 @@ class Settings:
         if not self.yt_dlp_binary.strip():
             raise ValidationAppError("invalid yt-dlp binary", "环境变量 XDL_YT_DLP_BINARY 配置不正确。")
         return [self.yt_dlp_binary]
+
+    @property
+    def ytdlp_proxy_args(self) -> list[str]:
+        if not self.ytdlp_proxy:
+            return []
+        return ["--proxy", self.ytdlp_proxy]
 
     def youtube_runtime_args(self, source_url: str) -> list[str]:
         if not _is_youtube_url(source_url):
@@ -287,6 +294,7 @@ class Settings:
             ytdlp_format_strategy=_get_ytdlp_format_strategy_env(),
             ffmpeg_threads=_get_nonnegative_int_env("XDL_FFMPEG_THREADS", 0),
             download_rate_limit=os.getenv("XDL_DOWNLOAD_RATE_LIMIT", "").strip(),
+            ytdlp_proxy=os.getenv("XDL_YTDLP_PROXY", "").strip(),
             ytdlp_external_downloader=os.getenv("XDL_YTDLP_EXTERNAL_DOWNLOADER", "").strip(),
             ytdlp_external_downloader_args=os.getenv("XDL_YTDLP_EXTERNAL_DOWNLOADER_ARGS", "").strip(),
             register_rate_limit=_get_positive_int_env("XDL_REGISTER_RATE_LIMIT", 5),

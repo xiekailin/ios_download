@@ -588,6 +588,7 @@ class DownloadJobWorker:
             "5",
             "--concurrent-fragments",
             str(self._settings.ytdlp_concurrent_fragments),
+            *self._settings.ytdlp_proxy_args,
             *self._delegate_download_engine_args(),
             *self._settings.youtube_runtime_args(source_url),
             "--max-filesize",
@@ -631,10 +632,19 @@ class DownloadJobWorker:
 
     def _external_downloader_args(self, downloader: str) -> str:
         if self._settings.ytdlp_external_downloader_args:
-            return self._settings.ytdlp_external_downloader_args
+            return self._with_external_downloader_proxy_args(self._settings.ytdlp_external_downloader_args, downloader)
         if self._settings.ytdlp_external_downloader.strip().lower() == "auto" and Path(downloader).name == "aria2c":
-            return _ARIA2C_DEFAULT_DOWNLOADER_ARGS
-        return ""
+            return self._with_external_downloader_proxy_args(_ARIA2C_DEFAULT_DOWNLOADER_ARGS, downloader)
+        return self._with_external_downloader_proxy_args("", downloader)
+
+    def _with_external_downloader_proxy_args(self, downloader_args: str, downloader: str) -> str:
+        if not self._settings.ytdlp_proxy or Path(downloader).name != "aria2c":
+            return downloader_args
+        if "--all-proxy" in downloader_args:
+            return downloader_args
+        if not downloader_args:
+            return f"aria2c:--all-proxy={self._settings.ytdlp_proxy}"
+        return f"{downloader_args} --all-proxy={self._settings.ytdlp_proxy}"
 
     def _delegate_ffmpeg_postprocessor_args(self, *, audio_only: bool) -> list[str]:
         postprocessor = "ExtractAudio+ffmpeg" if audio_only else "Merger+ffmpeg"

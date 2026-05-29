@@ -111,6 +111,7 @@ class YtDlpProvider:
             "--dump-single-json",
             "--no-warnings",
             "--skip-download",
+            *self._settings.ytdlp_proxy_args,
             *self._settings.youtube_runtime_args(url),
             "--",
             url,

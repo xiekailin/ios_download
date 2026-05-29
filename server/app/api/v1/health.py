@@ -32,6 +32,7 @@ def health(nonce: str | None = None, app_container: AppContainer = Depends(get_c
             "local_proof": local_proof,
             "youtube_cookies_from_browser": app_container.settings.youtube_cookies_from_browser,
             "youtube_cookies_disabled": app_container.settings.youtube_cookies_disabled,
+            "ytdlp_proxy": app_container.settings.ytdlp_proxy,
         }
     }
 

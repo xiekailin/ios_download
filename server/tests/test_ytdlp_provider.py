@@ -430,6 +430,50 @@ class YtDlpProviderTests(unittest.TestCase):
         self.assertIn("--cookies-from-browser", retry_command)
         self.assertIn("chrome", retry_command)
 
+    def test_extract_adds_ytdlp_proxy_flag(self) -> None:
+        settings = Settings(provider_timeout_seconds=5, ytdlp_proxy="http://127.0.0.1:7897")
+        provider = YtDlpProvider(settings)
+        payload = {"title": "demo", "webpage_url": "https://www.youtube.com/watch?v=TkORs79p-es", "ext": "mp4"}
+
+        with patch(
+            "app.extractors.ytdlp_provider.subprocess.run",
+            return_value=subprocess.CompletedProcess(args=["yt-dlp"], returncode=0, stdout=json.dumps(payload), stderr=""),
+        ) as run_mock:
+            provider.extract("https://www.youtube.com/watch?v=TkORs79p-es")
+
+        command = run_mock.call_args.args[0]
+        self.assertEqual(command[command.index("--proxy") + 1], "http://127.0.0.1:7897")
+        self.assertLess(command.index("--proxy"), command.index("--"))
+
+    def test_extract_preserves_ytdlp_proxy_on_cookie_retry(self) -> None:
+        settings = Settings(
+            provider_timeout_seconds=5,
+            ytdlp_proxy="http://127.0.0.1:7897",
+            youtube_cookies_file=Path("/tmp/missing-xdl-youtube-cookies.txt"),
+            youtube_cookies_from_browser="chrome",
+            youtube_cookies_disabled=False,
+        )
+        provider = YtDlpProvider(settings)
+        payload = {"title": "demo", "webpage_url": "https://www.youtube.com/watch?v=TkORs79p-es", "ext": "mp4"}
+
+        with patch(
+            "app.extractors.ytdlp_provider.subprocess.run",
+            side_effect=[
+                subprocess.CompletedProcess(
+                    args=["yt-dlp"],
+                    returncode=1,
+                    stdout="",
+                    stderr="ERROR: [youtube] Sign in to confirm you're not a bot",
+                ),
+                subprocess.CompletedProcess(args=["yt-dlp"], returncode=0, stdout=json.dumps(payload), stderr=""),
+            ],
+        ) as run_mock:
+            provider.extract("https://www.youtube.com/watch?v=TkORs79p-es")
+
+        retry_command = run_mock.call_args_list[1].args[0]
+        self.assertEqual(retry_command[retry_command.index("--proxy") + 1], "http://127.0.0.1:7897")
+        self.assertEqual(retry_command.count("--proxy"), 1)
+
     def test_extract_retries_youtube_login_error_with_uploaded_cookie_file(self) -> None:
         cookie_path = Path(self.provider._settings.database_path).parent / "youtube" / "cookies.txt"
         cookie_path.parent.mkdir(parents=True, exist_ok=True)

@@ -2,6 +2,7 @@ import Foundation
 import Darwin
 
 #if os(macOS)
+import CFNetwork
 import CryptoKit
 public protocol BackendProcess: Sendable {
     func terminate()
@@ -67,6 +68,7 @@ private struct BackendStartupKey: Hashable, Sendable {
     let expectedAppName: String
     let expectedYouTubeCookiesDisabled: Bool
     let expectedYouTubeCookiesFromBrowser: String?
+    let expectedYtDlpProxy: String
 }
 
 public struct LocalBackendLauncher: Sendable {
@@ -81,6 +83,7 @@ public struct LocalBackendLauncher: Sendable {
     private let expectedAppName: String
     private let expectedYouTubeCookiesDisabled: Bool
     private let expectedYouTubeCookiesFromBrowser: String?
+    private let expectedYtDlpProxy: String
     private let startupAttempts: Int
     public let localSecret: String
     private let startupRetryDelay: Duration
@@ -116,6 +119,7 @@ public struct LocalBackendLauncher: Sendable {
         self.expectedAppName = expectedAppName
         self.expectedYouTubeCookiesDisabled = environment["XDL_YOUTUBE_COOKIES_DISABLED"] == "1"
         self.expectedYouTubeCookiesFromBrowser = environment["XDL_YOUTUBE_COOKIES_FROM_BROWSER"]
+        self.expectedYtDlpProxy = environment["XDL_YTDLP_PROXY"] ?? ""
         self.localSecret = localSecret
         self.startupAttempts = startupAttempts
         self.startupRetryDelay = startupRetryDelay
@@ -156,7 +160,8 @@ public struct LocalBackendLauncher: Sendable {
             localSecret: localSecret,
             expectedAppName: expectedAppName,
             expectedYouTubeCookiesDisabled: expectedYouTubeCookiesDisabled,
-            expectedYouTubeCookiesFromBrowser: expectedYouTubeCookiesFromBrowser
+            expectedYouTubeCookiesFromBrowser: expectedYouTubeCookiesFromBrowser,
+            expectedYtDlpProxy: expectedYtDlpProxy
         )
     }
 
@@ -247,6 +252,9 @@ public struct LocalBackendLauncher: Sendable {
             }
             guard youtubeCookiesDisabled == expectedYouTubeCookiesDisabled,
                   health.data.youtubeCookiesFromBrowser == expectedYouTubeCookiesFromBrowser else {
+                return .mismatchedConfiguration
+            }
+            if let ytDlpProxy = health.data.ytDlpProxy, ytDlpProxy != expectedYtDlpProxy {
                 return .mismatchedConfiguration
             }
             return .matching
@@ -351,9 +359,10 @@ public struct LocalBackendLauncher: Sendable {
 
     public static func defaultEnvironment(
         resourceURL: URL? = Bundle.main.resourceURL,
-        performanceSettings: DownloadPerformanceSettings = .balanced
+        performanceSettings: DownloadPerformanceSettings = .balanced,
+        currentEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        systemProxyURL: String? = nil
     ) -> [String: String] {
-        let currentEnvironment = ProcessInfo.processInfo.environment
         var environment = [String: String]()
         for key in ["HOME", "TMPDIR", "USER", "LOGNAME", "LANG", "LC_ALL", "XDOWNLOADER_PYTHON", "XDOWNLOADER_SERVER_DIR"] {
             environment[key] = currentEnvironment[key]
@@ -395,12 +404,104 @@ public struct LocalBackendLauncher: Sendable {
         if !downloadRateLimit.isEmpty {
             environment["XDL_DOWNLOAD_RATE_LIMIT"] = downloadRateLimit
         }
+        if let proxyURL = resolvedDownloadProxyURL(currentEnvironment: currentEnvironment, systemProxyURL: systemProxyURL) {
+            environment["XDL_YTDLP_PROXY"] = proxyURL
+            for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+                environment[key] = nonEmpty(currentEnvironment[key]) ?? proxyURL
+            }
+            let noProxy = nonEmpty(currentEnvironment["NO_PROXY"])
+                ?? nonEmpty(currentEnvironment["no_proxy"])
+                ?? "127.0.0.1,localhost,::1,*.local,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+            environment["NO_PROXY"] = noProxy
+            environment["no_proxy"] = noProxy
+        }
         environment["XDL_YOUTUBE_COOKIES_FROM_BROWSER"] = "chrome"
         environment["XDL_YOUTUBE_REMOTE_COMPONENTS"] = "ejs:github"
         if let demucsPythonURL = demucsPythonURL(supportDirectory: supportDirectory) {
             environment["XDL_AUDIO_SEPARATION_COMMAND"] = "\(shellQuoted(demucsPythonURL.path)) -m demucs --two-stems=vocals --filename {stem}.{ext} -o {output_dir:q} {input:q}"
         }
         return environment
+    }
+
+    private static func resolvedDownloadProxyURL(currentEnvironment: [String: String], systemProxyURL: String?) -> String? {
+        nonEmpty(currentEnvironment["XDL_YTDLP_PROXY"])
+            ?? nonEmpty(currentEnvironment["HTTPS_PROXY"])
+            ?? nonEmpty(currentEnvironment["https_proxy"])
+            ?? nonEmpty(currentEnvironment["HTTP_PROXY"])
+            ?? nonEmpty(currentEnvironment["http_proxy"])
+            ?? nonEmpty(currentEnvironment["ALL_PROXY"])
+            ?? nonEmpty(currentEnvironment["all_proxy"])
+            ?? nonEmpty(systemProxyURL)
+            ?? defaultSystemProxyURL()
+    }
+
+    private static func defaultSystemProxyURL() -> String? {
+        guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+            return nil
+        }
+        return systemHTTPProxyURL(
+            settings: settings,
+            enableKey: kCFNetworkProxiesHTTPSEnable,
+            hostKey: kCFNetworkProxiesHTTPSProxy,
+            portKey: kCFNetworkProxiesHTTPSPort
+        )
+            ?? systemHTTPProxyURL(
+                settings: settings,
+                enableKey: kCFNetworkProxiesHTTPEnable,
+                hostKey: kCFNetworkProxiesHTTPProxy,
+                portKey: kCFNetworkProxiesHTTPPort
+            )
+            ?? systemSOCKSProxyURL(settings: settings)
+    }
+
+    private static func systemHTTPProxyURL(settings: [String: Any], enableKey: CFString, hostKey: CFString, portKey: CFString) -> String? {
+        guard isProxyEnabled(settings[enableKey as String]),
+              let host = nonEmpty(settings[hostKey as String] as? String),
+              let port = proxyPort(settings[portKey as String])
+        else {
+            return nil
+        }
+        return proxyURL(scheme: "http", host: host, port: port)
+    }
+
+    private static func systemSOCKSProxyURL(settings: [String: Any]) -> String? {
+        guard isProxyEnabled(settings[kCFNetworkProxiesSOCKSEnable as String]),
+              let host = nonEmpty(settings[kCFNetworkProxiesSOCKSProxy as String] as? String),
+              let port = proxyPort(settings[kCFNetworkProxiesSOCKSPort as String])
+        else {
+            return nil
+        }
+        return proxyURL(scheme: "socks5", host: host, port: port)
+    }
+
+    private static func isProxyEnabled(_ value: Any?) -> Bool {
+        if let number = value as? NSNumber {
+            return number.boolValue
+        }
+        if let bool = value as? Bool {
+            return bool
+        }
+        return false
+    }
+
+    private static func proxyPort(_ value: Any?) -> Int? {
+        if let number = value as? NSNumber {
+            return number.intValue > 0 ? number.intValue : nil
+        }
+        if let int = value as? Int {
+            return int > 0 ? int : nil
+        }
+        return nil
+    }
+
+    private static func proxyURL(scheme: String, host: String, port: Int) -> String {
+        let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        return "\(scheme)://\(formattedHost):\(port)"
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     public static func demucsPythonURL(supportDirectory: URL) -> URL? {
@@ -449,6 +550,7 @@ public struct LocalBackendLauncher: Sendable {
             let localProof: String?
             let youtubeCookiesDisabled: Bool?
             let youtubeCookiesFromBrowser: String?
+            let ytDlpProxy: String?
 
             private enum CodingKeys: String, CodingKey {
                 case status
@@ -456,6 +558,7 @@ public struct LocalBackendLauncher: Sendable {
                 case localProof = "local_proof"
                 case youtubeCookiesDisabled = "youtube_cookies_disabled"
                 case youtubeCookiesFromBrowser = "youtube_cookies_from_browser"
+                case ytDlpProxy = "ytdlp_proxy"
             }
         }
 
