@@ -33,11 +33,13 @@ _YTDLP_ETA_RE = re.compile(r"ETA\s+(?P<eta>[0-9:]+)")
 _YTDLP_DOWNLOADED_RE = re.compile(r"^\[download\]\s+(?P<size>[0-9.]+(?:[KMGTPE]?i?B|B))(?=\s+at|\s*$)")
 _ARTIFACT_INVALID_CHARS_RE = re.compile(r"[\x00-\x1f\\/:*?\"<>|]+")
 _ARTIFACT_WHITESPACE_RE = re.compile(r"\s+")
+_ARTIFACT_CREATOR_PREFIX_RE = re.compile(r"^@+")
 _BEST_MP4_FORMAT_SELECTOR = "bestvideo*[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo*+bestaudio/best"
 _FAST_MP4_FORMAT_SELECTOR = "best[ext=mp4]/bestvideo*[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
 _COMPATIBLE_FORMAT_SELECTOR = "best/bestvideo*+bestaudio/bestaudio/best"
 _ARIA2C_DEFAULT_DOWNLOADER_ARGS = "aria2c:-x 8 -s 8 -k 1M"
 _ALLOWED_ARTIFACT_EXTENSIONS = frozenset({"mp4", "mov", "webm", "m4a", "mp3", "jpg", "jpeg", "png", "webp", "gif"})
+_VIDEO_ARTIFACT_EXTENSIONS = frozenset({"mp4", "mov", "webm", "m4v"})
 _PROGRESS_UPDATE_INTERVAL_SECONDS = 0.5
 _MAX_DELEGATE_STDERR_LINES = 200
 _DELEGATE_DOWNLOAD_RETRY_COUNT = 3
@@ -170,6 +172,7 @@ class DownloadJobWorker:
                 artifact_path = self._download_via_ytdlp(
                     job_id=job_id,
                     title=extracted.title,
+                    author_handle=extracted.author_handle,
                     source_url=normalize_extraction_source_url(job.source_url),
                     ext=extracted.file_extension,
                     audio_only=job.job_type == JobType.AUDIO_DOWNLOAD,
@@ -180,6 +183,8 @@ class DownloadJobWorker:
                 artifact_path = self._download_media(
                     job_id=job_id,
                     title=extracted.title,
+                    author_handle=extracted.author_handle if job.job_type == JobType.DOWNLOAD else None,
+                    job_type=JobType.DOWNLOAD,
                     url=extracted.direct_url,
                     allowed_addresses=extracted.direct_url_addresses,
                     ext=extracted.file_extension,
@@ -320,6 +325,8 @@ class DownloadJobWorker:
         *,
         job_id: str,
         title: str | None,
+        author_handle: str | None,
+        job_type: JobType,
         url: str | None,
         allowed_addresses: tuple[str, ...],
         ext: str,
@@ -332,7 +339,7 @@ class DownloadJobWorker:
         output_path = self._allocate_artifact_path(
             stem=self._safe_artifact_stem(title, fallback=job_id),
             ext=ext,
-            directory=self._artifact_output_dir(JobType.DOWNLOAD),
+            directory=self._artifact_output_dir(job_type, author_handle=author_handle, ext=ext),
         )
         temp_path = output_path.with_suffix(output_path.suffix + ".part")
         last_reported_at = 0.0
@@ -387,6 +394,7 @@ class DownloadJobWorker:
         *,
         job_id: str,
         title: str | None,
+        author_handle: str | None,
         source_url: str,
         ext: str,
         audio_only: bool = False,
@@ -411,7 +419,7 @@ class DownloadJobWorker:
             self._cleanup_file(artifact_path)
             raise DownloadAppError("delegated download exceeds size limit")
         self._cleanup_delegate_partials(job_id)
-        return self._finalize_delegate_artifact(artifact_path, title=title, fallback=job_id)
+        return self._finalize_delegate_artifact(artifact_path, title=title, author_handle=author_handle, fallback=job_id)
 
     def _run_delegate_download_with_retries(self, *, job_id: str, command: list[str], source_url: str) -> None:
         retry_command = command
@@ -768,7 +776,7 @@ class DownloadJobWorker:
             if output_path.stat().st_size > self._settings.download_max_bytes:
                 self._cleanup_file(output_path)
                 raise DownloadAppError("extracted mp3 exceeds size limit")
-            return self._finalize_delegate_artifact(output_path, title=title, fallback=job_id)
+            return self._finalize_delegate_artifact(output_path, title=title, author_handle=None, fallback=job_id)
         except FileNotFoundError as exc:
             self._cleanup_file(output_path)
             raise DownloadAppError("ffmpeg binary not found", "当前音频转换器暂时不可用。") from exc
@@ -1090,6 +1098,13 @@ class DownloadJobWorker:
             return fallback
         return cleaned[:120].rstrip(" .") or fallback
 
+    def _safe_creator_dir_name(self, author_handle: str | None) -> str | None:
+        cleaned = self._safe_artifact_stem(author_handle, fallback="")
+        cleaned = _ARTIFACT_CREATOR_PREFIX_RE.sub("", cleaned).strip(" .")
+        if not cleaned:
+            return None
+        return cleaned[:80].rstrip(" .") or None
+
     def _safe_child_dir(self, *parts: str) -> Path:
         root = self._settings.artifacts_dir.resolve()
         directory = self._settings.artifacts_dir.joinpath(*parts)
@@ -1101,13 +1116,23 @@ class DownloadJobWorker:
             raise DownloadAppError("artifact output directory is unsafe", "文件目录配置异常。") from exc
         return resolved
 
-    def _artifact_output_dir(self, job_type: JobType) -> Path:
-        return self._safe_child_dir("Audio" if job_type == JobType.AUDIO_DOWNLOAD else "Videos")
+    def _artifact_output_dir(self, job_type: JobType, *, author_handle: str | None = None, ext: str | None = None) -> Path:
+        if job_type == JobType.AUDIO_DOWNLOAD:
+            return self._safe_child_dir("Audio")
+        creator_dir = self._safe_creator_dir_name(author_handle) if self._normalize_extension(ext or "") in _VIDEO_ARTIFACT_EXTENSIONS else None
+        if creator_dir is None:
+            return self._safe_child_dir("Videos")
+        return self._safe_child_dir("Videos", creator_dir)
 
-    def _delegate_artifact_output_dir(self, ext: str) -> Path:
+    def _delegate_artifact_output_dir(self, ext: str, *, author_handle: str | None = None) -> Path:
         normalized_ext = self._normalize_extension(ext)
         audio_extensions = {"mp3", "m4a", "aac", "flac", "wav"}
-        return self._safe_child_dir("Audio" if normalized_ext in audio_extensions else "Videos")
+        if normalized_ext in audio_extensions:
+            return self._safe_child_dir("Audio")
+        creator_dir = self._safe_creator_dir_name(author_handle) if normalized_ext in _VIDEO_ARTIFACT_EXTENSIONS else None
+        if creator_dir is None:
+            return self._safe_child_dir("Videos")
+        return self._safe_child_dir("Videos", creator_dir)
 
     def _allocate_artifact_path(self, *, stem: str, ext: str, directory: Path | None = None) -> Path:
         normalized_ext = self._normalize_extension(ext)
@@ -1123,10 +1148,10 @@ class DownloadJobWorker:
             except FileExistsError:
                 index += 1
 
-    def _finalize_delegate_artifact(self, path: Path, *, title: str | None, fallback: str) -> Path:
+    def _finalize_delegate_artifact(self, path: Path, *, title: str | None, author_handle: str | None, fallback: str) -> Path:
         ext = path.suffix.lstrip(".") or "mp4"
         stem = self._safe_artifact_stem(title, fallback=fallback)
-        output_dir = self._delegate_artifact_output_dir(ext)
+        output_dir = self._delegate_artifact_output_dir(ext, author_handle=author_handle)
         if path.parent == output_dir and path.stem == stem and self._normalize_extension(ext) == ext:
             return path
         final_path = self._allocate_artifact_path(stem=stem, ext=ext, directory=output_dir)

@@ -298,13 +298,23 @@ class YouTubeChannelScanTests(unittest.TestCase):
         ]
         for path in expected_files:
             path.write_bytes(b"video")
+        creator_dir = videos_dir / "脑洞乌托邦"
+        creator_dir.mkdir()
+        creator_path = creator_dir / "会员 G.mp4"
+        creator_path.write_bytes(b"video")
+        other_creator_dir = videos_dir / "其他博主"
+        other_creator_dir.mkdir()
+        (other_creator_dir / "会员 H.mp4").write_bytes(b"video")
         (videos_dir / "会员 E.mp3").write_bytes(b"audio")
         outside_path = self.container.settings.artifacts_dir / "outside.mp4"
         outside_path.write_bytes(b"video")
         (videos_dir / "会员 F.mp4").symlink_to(outside_path)
+        payloads = [{"title": title} for title in ["会员 A", "会员 B", "会员 C", "会员 D", "会员 E", "会员 F"]]
+        payloads.append({"title": "会员 G", "channel": "脑洞乌托邦"})
+        payloads.append({"title": "会员 H", "channel": "脑洞乌托邦"})
         stdout = "\n".join(
-            json.dumps({"id": f"member{index:05d}", "title": title, "availability": "subscriber_only"})
-            for index, title in enumerate(["会员 A", "会员 B", "会员 C", "会员 D", "会员 E", "会员 F"], start=1)
+            json.dumps({"id": f"member{index:05d}", "availability": "subscriber_only", **payload})
+            for index, payload in enumerate(payloads, start=1)
         )
         with patch(
             "app.services.youtube_channel_scan.subprocess.run",
@@ -323,6 +333,9 @@ class YouTubeChannelScanTests(unittest.TestCase):
             self.assertTrue(items[title]["can_reuse_existing"])
             self.assertEqual(items[title]["existing_file_name"], path.name)
             self.assertEqual(items[title]["existing_local_path"], str(path.resolve()))
+        self.assertTrue(items["会员 G"]["can_reuse_existing"])
+        self.assertEqual(items["会员 G"]["existing_local_path"], str(creator_path.resolve()))
+        self.assertFalse(items["会员 H"]["can_reuse_existing"])
         self.assertFalse(items["会员 E"]["can_reuse_existing"])
         self.assertFalse(items["会员 F"]["can_reuse_existing"])
 

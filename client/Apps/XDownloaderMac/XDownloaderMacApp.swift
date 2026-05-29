@@ -1765,6 +1765,8 @@ struct XDownloaderMacApp: App {
                 image
                     .resizable()
                     .aspectRatio(contentMode: .fill)
+                    .saturation(isDownloaded ? 0.15 : 1)
+                    .opacity(isDownloaded ? 0.58 : 1)
             } placeholder: {
                 RoundedRectangle(cornerRadius: MacNativeStyle.cornerRadius)
                     .fill(Color.secondary.opacity(0.12))
@@ -1781,7 +1783,7 @@ struct XDownloaderMacApp: App {
                     if isDownloaded {
                         Label("已下载", systemImage: "checkmark.circle.fill")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(.secondary)
                     }
                     if let durationText = video.durationText {
                         Text(durationText)
@@ -1796,6 +1798,7 @@ struct XDownloaderMacApp: App {
                 }
                 Text(video.displayTitle)
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isDownloaded ? .secondary : .primary)
                     .lineLimit(2)
                 Text(video.url)
                     .font(.caption)
@@ -1821,10 +1824,10 @@ struct XDownloaderMacApp: App {
             }
         }
         .padding(10)
-        .background(MacNativeStyle.insetBackground, in: RoundedRectangle(cornerRadius: MacNativeStyle.cornerRadius))
+        .background(isDownloaded ? Color.secondary.opacity(0.07) : MacNativeStyle.insetBackground, in: RoundedRectangle(cornerRadius: MacNativeStyle.cornerRadius))
         .overlay(
             RoundedRectangle(cornerRadius: MacNativeStyle.cornerRadius)
-                .stroke(MacNativeStyle.border, lineWidth: 1)
+                .stroke(isDownloaded ? MacNativeStyle.border.opacity(0.55) : MacNativeStyle.border, lineWidth: 1)
         )
     }
 

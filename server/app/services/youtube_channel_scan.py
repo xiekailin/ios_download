@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import os
 import re
 import subprocess
 from typing import Any, Callable
@@ -239,28 +240,46 @@ class YouTubeChannelScanService:
             return {}
 
         files: dict[str, Path] = {}
-        for path in videos_dir.iterdir():
-            if path.is_symlink() or not path.is_file():
-                continue
-            resolved_path = path.resolve()
-            try:
-                resolved_path.relative_to(videos_dir)
-            except ValueError:
-                continue
-            ext = path.suffix.lstrip(".").lower()
-            if ext not in _LOCAL_VIDEO_EXTENSIONS:
-                continue
-            stem = _ARTIFACT_COPY_SUFFIX_RE.sub("", path.stem)
-            key = _artifact_stem_key(stem)
-            if key and key not in files:
-                files[key] = resolved_path
+        for root, dirnames, filenames in os.walk(videos_dir, followlinks=False):
+            root_path = Path(root)
+            dirnames[:] = [dirname for dirname in dirnames if not (root_path / dirname).is_symlink()]
+            for file_name in filenames:
+                path = root_path / file_name
+                self._add_local_video_file(files, path, videos_dir)
         return files
+
+    def _add_local_video_file(self, files: dict[str, Path], path: Path, videos_dir: Path) -> None:
+        if path.is_symlink() or not path.is_file():
+            return
+        resolved_path = path.resolve()
+        try:
+            resolved_path.relative_to(videos_dir)
+        except ValueError:
+            return
+        ext = path.suffix.lstrip(".").lower()
+        if ext not in _LOCAL_VIDEO_EXTENSIONS:
+            return
+        stem = _ARTIFACT_COPY_SUFFIX_RE.sub("", path.stem)
+        title_key = _artifact_stem_key(stem)
+        if not title_key:
+            return
+        if path.parent == videos_dir:
+            files.setdefault(title_key, resolved_path)
+            return
+        creator_key = _creator_stem_key(path.parent.name)
+        if creator_key:
+            files.setdefault(f"{creator_key}/{title_key}", resolved_path)
 
     def _matching_local_video_file(self, payload: dict[str, Any], local_video_files: dict[str, Path]) -> Path | None:
         title = _string_value(payload.get("title"))
         if title is None:
             return None
-        return local_video_files.get(_artifact_stem_key(title))
+        title_key = _artifact_stem_key(title)
+        for creator_key in _payload_creator_keys(payload):
+            match = local_video_files.get(f"{creator_key}/{title_key}")
+            if match is not None:
+                return match
+        return local_video_files.get(title_key)
 
 
 def _is_youtube_playlist_url(url: str) -> bool:
@@ -394,6 +413,19 @@ def _artifact_stem_key(title: str | None) -> str:
     cleaned = _ARTIFACT_INVALID_CHARS_RE.sub(" ", title or "")
     cleaned = _ARTIFACT_WHITESPACE_RE.sub(" ", cleaned).strip(" .")
     return (cleaned[:120].rstrip(" .") or "").casefold()
+
+
+def _creator_stem_key(value: str | None) -> str:
+    return _artifact_stem_key(value).lstrip("@")
+
+
+def _payload_creator_keys(payload: dict[str, Any]) -> tuple[str, ...]:
+    keys: list[str] = []
+    for field in ("channel", "uploader", "uploader_id"):
+        key = _creator_stem_key(_string_value(payload.get(field)))
+        if key and key not in keys:
+            keys.append(key)
+    return tuple(keys)
 
 
 def _redact_error_text(value: str) -> str:

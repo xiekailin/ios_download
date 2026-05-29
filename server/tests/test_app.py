@@ -3594,6 +3594,51 @@ class AppTests(unittest.TestCase):
         self.assertEqual(Path(artifact.storage_path).parent.name, "Videos")
         self.assertTrue(Path(artifact.storage_path).exists())
 
+    def test_worker_stores_direct_video_in_author_subdirectory(self) -> None:
+        device = DeviceRepository(self.container.database).create(
+            name="Worker Device",
+            platform=Platform.IOS,
+            app_version="1.0",
+            token_hash="worker-video-author-directory",
+        )
+        job = self.container.job_service._repository.create(
+            device_id=device.id,
+            source_url="https://x.com/demo/status/123",
+            normalized_url="https://x.com/demo/status/123",
+            selected_quality=None,
+            job_type=JobType.DOWNLOAD,
+        )
+        worker = DownloadJobWorker(
+            settings=self.container.settings,
+            jobs=self.container.job_service._repository,
+            artifacts=self.container.artifact_service._artifacts,
+            selector=self.container.job_service._runner.worker._selector,
+            downloader=self.container.job_service._runner.worker._downloader,
+        )
+        extracted = ExtractedMedia(
+            provider="yt-dlp",
+            title="video title",
+            author_handle="@Video Author:/",
+            thumbnail_url=None,
+            direct_url="https://video.twimg.com/media/clip.mp4",
+            direct_url_addresses=("8.8.8.8",),
+            webpage_url="https://x.com/demo/status/123",
+            file_extension="mp4",
+        )
+
+        with patch.object(worker._selector, "extract", return_value=extracted):
+            with patch.object(worker._downloader, "download", side_effect=lambda **kwargs: kwargs["output_path"].write_bytes(b"video")):
+                worker.run(job.id)
+
+        updated = self.container.job_service._repository.get(job.id)
+        artifact = self.container.artifact_service._artifacts.get(updated.artifact_id)
+        self.assertEqual(
+            Path(artifact.storage_path).parent.relative_to(self.container.settings.artifacts_dir.resolve()),
+            Path("Videos/Video Author"),
+        )
+        self.assertEqual(artifact.file_name, "video title.mp4")
+        self.assertTrue(Path(artifact.storage_path).exists())
+
     def test_worker_records_phase_performance_metrics_for_direct_video(self) -> None:
         device = DeviceRepository(self.container.database).create(
             name="Worker Device",
@@ -5170,6 +5215,10 @@ class AppTests(unittest.TestCase):
         self.assertIsNotNone(artifact)
         self.assertEqual(artifact.file_name, "Readable Title.webm")
         self.assertEqual(Path(artifact.storage_path).name, "Readable Title.webm")
+        self.assertEqual(
+            Path(artifact.storage_path).parent.relative_to(self.container.settings.artifacts_dir.resolve()),
+            Path("Videos/author"),
+        )
 
     def test_worker_delegate_download_does_not_add_youtube_runtime_flags_for_bilibili(self) -> None:
         device = DeviceRepository(self.container.database).create(

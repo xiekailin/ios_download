@@ -47,7 +47,7 @@ class YtDlpProvider:
             raise ProviderAppError("invalid yt-dlp JSON output")
 
         title = payload.get("title")
-        author = payload.get("uploader_id") or payload.get("uploader")
+        author = payload.get("uploader") or payload.get("channel") or payload.get("uploader_id")
         thumbnail = payload.get("thumbnail")
         webpage_url = payload.get("webpage_url") or url
         source_platform = detect_source_platform(url)
