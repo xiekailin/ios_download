@@ -24,6 +24,7 @@ public protocol ClientAPI: Sendable {
     func youtubeCookieStatus(token: String) async throws -> YouTubeCookieStatus
     func uploadYouTubeCookies(fileURL: URL, token: String) async throws -> YouTubeCookieStatus
     func deleteYouTubeCookies(token: String) async throws -> YouTubeCookieStatus
+    func scanYouTubeChannelMemberVideos(url: String, maxItems: Int, token: String) async throws -> YouTubeChannelMemberVideosScanResult
     func cancelJob(id: String, token: String) async throws -> Job
     func retryJob(id: String, token: String) async throws -> Job
     func pauseJob(id: String, token: String) async throws -> Job
@@ -343,6 +344,64 @@ public final class AppController {
             store.setYouTubeCookieStatus(status)
             store.setError(nil)
             return status
+        } catch {
+            store.setError(error.localizedDescription)
+            return nil
+        }
+    }
+
+    public func scanYouTubeChannelMemberVideos(store: JobStore, maxItems: Int = 200) async -> YouTubeChannelMemberVideosScanResult? {
+        guard !store.isYouTubeChannelScanning else {
+            return nil
+        }
+        let rawURL = store.youtubeChannelDraftURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawURL.isEmpty else {
+            store.setYouTubeChannelScanError("请输入 YouTube 频道主页链接。")
+            return nil
+        }
+        guard Self.isValidYouTubeChannelURL(rawURL) else {
+            store.setYouTubeChannelScanError("请输入 YouTube 频道主页链接。")
+            return nil
+        }
+        store.setYouTubeChannelScanning(true)
+        defer { store.setYouTubeChannelScanning(false) }
+        do {
+            if store.registration?.accessToken == nil {
+                try await ensureRegistration(store: store)
+            }
+            guard let token = store.registration?.accessToken else {
+                store.setYouTubeChannelScanError("设备初始化失败，请重试。")
+                return nil
+            }
+            let result = try await apiClient.scanYouTubeChannelMemberVideos(url: rawURL, maxItems: maxItems, token: token)
+            store.setYouTubeChannelScanResult(result)
+            store.setYouTubeChannelScanError(nil)
+            return result
+        } catch {
+            store.setYouTubeChannelScanError(error.localizedDescription)
+            return nil
+        }
+    }
+
+    public func submitYouTubeChannelMemberVideo(_ video: YouTubeChannelMemberVideo, store: JobStore) async -> Job? {
+        do {
+            if store.registration?.accessToken == nil {
+                try await ensureRegistration(store: store)
+            }
+            guard let token = store.registration?.accessToken else {
+                store.setError("设备初始化失败，请重试。")
+                return nil
+            }
+            let job = try await apiClient.createJob(
+                url: video.url,
+                preferredQuality: store.settings.preferredQuality,
+                token: token
+            )
+            store.upsert(job)
+            try await jobsStore.saveJobs(store.jobs)
+            store.setError(nil)
+            startPolling(store: store)
+            return job
         } catch {
             store.setError(error.localizedDescription)
             return nil
@@ -849,5 +908,37 @@ public final class AppController {
         default:
             return false
         }
+    }
+
+    nonisolated public static func isValidYouTubeChannelURL(_ value: String) -> Bool {
+        guard let components = URLComponents(string: value),
+              let host = components.host?.lowercased(),
+              let scheme = components.scheme?.lowercased()
+        else {
+            return false
+        }
+        guard ["http", "https"].contains(scheme) else {
+            return false
+        }
+        if components.user != nil || components.password != nil {
+            return false
+        }
+        if let port = components.port, ![80, 443].contains(port) {
+            return false
+        }
+        guard ["youtube.com", "www.youtube.com", "m.youtube.com"].contains(host) else {
+            return false
+        }
+        let parts = components.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard let first = parts.first else {
+            return false
+        }
+        if first.hasPrefix("@") {
+            return parts.count == 1 || (parts.count == 2 && parts[1] == "videos")
+        }
+        if ["channel", "c", "user"].contains(first) {
+            return parts.count == 2 || (parts.count == 3 && parts[2] == "videos")
+        }
+        return false
     }
 }

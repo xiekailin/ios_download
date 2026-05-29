@@ -279,6 +279,61 @@ struct APIClientTests {
     #expect(preview.existingLocalPath == "/tmp/existing.mp4")
 }
 
+@Test func apiClientScansYouTubeChannelMemberVideos() async throws {
+    let apiClient = APIClient(baseURL: URL(string: "http://127.0.0.1:18767")!, session: makeSession(), localSecret: "secret-1")
+    let response = Data(#"""
+    {
+      "data": {
+        "source_url": "https://www.youtube.com/@NDWTB/videos",
+        "normalized_url": "https://www.youtube.com/@NDWTB/videos",
+        "channel_id": "channel-1",
+        "channel_title": "脑洞乌托邦",
+        "scanned_count": 2,
+        "member_only_count": 1,
+        "items": [
+          {
+            "video_id": "TkORs79p-es",
+            "url": "https://www.youtube.com/watch?v=TkORs79p-es",
+            "title": "会员视频",
+            "thumbnail_url": "https://example.com/thumb.jpg",
+            "duration_seconds": 734,
+            "upload_date": "20260501",
+            "availability": "subscriber_only",
+            "channel": "脑洞乌托邦",
+            "uploader_id": "@NDWTB",
+            "active_job_id": null,
+            "completed_job_id": "job-1",
+            "existing_artifact_id": "artifact-1",
+            "existing_file_name": "member.webm",
+            "existing_local_path": "/tmp/member.webm",
+            "can_reuse_existing": true
+          }
+        ]
+      }
+    }
+    """#.utf8)
+
+    URLProtocolStub.handler = { request in
+        #expect(request.url?.path == "/api/v1/youtube/channel/member-videos/scan")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer token-1")
+        #expect(request.value(forHTTPHeaderField: "X-XDownloader-Local-Secret") == "secret-1")
+        let body = requestBodyString(request)
+        #expect(body.contains("\"url\":\"https:\\/\\/www.youtube.com\\/@NDWTB\\/videos\""))
+        #expect(body.contains("\"max_items\":50"))
+        return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, response)
+    }
+
+    let result = try await apiClient.scanYouTubeChannelMemberVideos(url: "https://www.youtube.com/@NDWTB/videos", maxItems: 50, token: "token-1")
+
+    #expect(result.channelTitle == "脑洞乌托邦")
+    #expect(result.scannedCount == 2)
+    #expect(result.memberOnlyCount == 1)
+    #expect(result.items[0].videoID == "TkORs79p-es")
+    #expect(result.items[0].completedJobID == "job-1")
+    #expect(result.items[0].canReuseExisting)
+}
+
 @Test func apiClientListsJobLogs() async throws {
     let apiClient = APIClient(baseURL: URL(string: "http://127.0.0.1:18767")!, session: makeSession(), localSecret: "secret-1")
     let response = Data(#"""

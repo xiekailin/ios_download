@@ -1,0 +1,273 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import re
+import subprocess
+from typing import Any, Callable
+from urllib.parse import urlparse, urlunparse
+
+from app.core.config import Settings
+from app.core.errors import ProviderAppError, ProviderUnavailableError, ValidationAppError
+from app.core.ytdlp_errors import extract_ytdlp_error_text, ytdlp_safe_error_text, ytdlp_user_message
+from app.domain.models import Artifact, Device, Job, JobType
+from app.services.repositories import ArtifactRepository, JobRepository
+from app.services.url_tools import normalize_source_url
+
+_MEMBER_ONLY_AVAILABILITY = frozenset({"subscriber_only"})
+_YOUTUBE_CHANNEL_PREFIXES = ("/@", "/channel/", "/c/", "/user/")
+_SECRET_TEXT_RE = re.compile(r"(?i)(authorization|cookie|token|secret|sid)=?\s*[:=]\s*[^\s&]+")
+
+
+@dataclass(slots=True)
+class YouTubeChannelMemberVideo:
+    video_id: str
+    url: str
+    title: str | None
+    thumbnail_url: str | None
+    duration_seconds: float | None
+    upload_date: str | None
+    availability: str
+    channel: str | None
+    uploader_id: str | None
+    active_job_id: str | None
+    completed_job_id: str | None
+    existing_artifact_id: str | None
+    existing_file_name: str | None
+    existing_local_path: str | None
+    can_reuse_existing: bool
+
+
+@dataclass(slots=True)
+class YouTubeChannelMemberVideosScan:
+    source_url: str
+    normalized_url: str
+    channel_id: str | None
+    channel_title: str | None
+    scanned_count: int
+    member_only_count: int
+    items: list[YouTubeChannelMemberVideo]
+
+
+class YouTubeChannelScanService:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        jobs: JobRepository,
+        artifacts: ArtifactRepository,
+        local_artifact_path: Callable[[str, Device], str | None],
+    ) -> None:
+        self._settings = settings
+        self._jobs = jobs
+        self._artifacts = artifacts
+        self._local_artifact_path = local_artifact_path
+
+    def scan_member_videos(
+        self,
+        *,
+        device: Device,
+        channel_url: str,
+        max_items: int,
+        start_index: int = 1,
+    ) -> YouTubeChannelMemberVideosScan:
+        normalized_url = normalize_youtube_channel_url(channel_url)
+        payloads = self._run_channel_scan(normalized_url, max_items=max_items, start_index=start_index)
+        items: list[YouTubeChannelMemberVideo] = []
+        channel_id: str | None = None
+        channel_title: str | None = None
+        scanned_count = 0
+
+        for payload in payloads:
+            video_id = _string_value(payload.get("id"))
+            if not video_id:
+                continue
+            scanned_count += 1
+            channel_id = channel_id or _string_value(payload.get("channel_id"))
+            channel_title = channel_title or _string_value(payload.get("channel"))
+            availability = _string_value(payload.get("availability")) or ""
+            if availability not in _MEMBER_ONLY_AVAILABILITY:
+                continue
+            items.append(self._member_video_from_payload(payload, device=device, video_id=video_id, availability=availability))
+
+        return YouTubeChannelMemberVideosScan(
+            source_url=channel_url,
+            normalized_url=normalized_url,
+            channel_id=channel_id,
+            channel_title=channel_title,
+            scanned_count=scanned_count,
+            member_only_count=len(items),
+            items=items,
+        )
+
+    def _run_channel_scan(self, normalized_url: str, *, max_items: int, start_index: int) -> list[dict[str, Any]]:
+        end_index = start_index + max_items - 1
+        command = [
+            *self._settings.yt_dlp_command,
+            "--ignore-config",
+            "--dump-json",
+            "--skip-download",
+            "--no-warnings",
+            "--playlist-items",
+            f"{start_index}:{end_index}",
+            *self._settings.ytdlp_proxy_args,
+            *self._settings.youtube_runtime_args(normalized_url, allow_channel=True),
+            *self._settings.youtube_cookie_retry_args(normalized_url, allow_channel=True),
+            "--",
+            normalized_url,
+        ]
+        result = self._run(command)
+        if result.returncode != 0:
+            error_text = _redact_error_text(extract_ytdlp_error_text(result.stdout, result.stderr))
+            raise ProviderAppError(ytdlp_safe_error_text(error_text), ytdlp_user_message(error_text, retried_with_cookie=bool(self._settings.youtube_cookie_retry_args(normalized_url, allow_channel=True))))
+        return _parse_ytdlp_json_lines(result.stdout)
+
+    def _run(self, command: list[str]) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=self._settings.provider_timeout_seconds,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise ProviderUnavailableError("yt-dlp binary not found") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ProviderAppError("yt-dlp timed out", "扫描频道超时，请稍后重试。") from exc
+
+    def _member_video_from_payload(
+        self,
+        payload: dict[str, Any],
+        *,
+        device: Device,
+        video_id: str,
+        availability: str,
+    ) -> YouTubeChannelMemberVideo:
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        normalized_url = normalize_source_url(url)
+        active_job = self._jobs.get_active_for_device_url(device.id, normalized_url, job_type=JobType.DOWNLOAD)
+        completed_job = self._jobs.get_latest_completed_for_device_url(device.id, normalized_url, job_type=JobType.DOWNLOAD)
+        artifact = self._completed_artifact(completed_job)
+        existing_local_path = self._local_artifact_path(artifact.storage_path, device) if artifact is not None else None
+        return YouTubeChannelMemberVideo(
+            video_id=video_id,
+            url=url,
+            title=_string_value(payload.get("title")),
+            thumbnail_url=_string_value(payload.get("thumbnail")),
+            duration_seconds=_number_value(payload.get("duration")),
+            upload_date=_string_value(payload.get("upload_date")),
+            availability=availability,
+            channel=_string_value(payload.get("channel")),
+            uploader_id=_string_value(payload.get("uploader_id")),
+            active_job_id=active_job.id if active_job is not None else None,
+            completed_job_id=completed_job.id if completed_job is not None else None,
+            existing_artifact_id=artifact.id if artifact is not None else None,
+            existing_file_name=artifact.file_name if artifact is not None else None,
+            existing_local_path=existing_local_path,
+            can_reuse_existing=existing_local_path is not None,
+        )
+
+    def _completed_artifact(self, completed_job: Job | None) -> Artifact | None:
+        if completed_job is None or completed_job.artifact_id is None:
+            return None
+        artifact = self._artifacts.get(completed_job.artifact_id)
+        if artifact is None or artifact.job_id != completed_job.id:
+            return None
+        return artifact
+
+
+def normalize_youtube_channel_url(raw_url: str) -> str:
+    parsed = urlparse(raw_url.strip())
+    if parsed.scheme not in {"http", "https"}:
+        raise ValidationAppError("invalid YouTube channel URL", "请输入 YouTube 频道主页链接。")
+    if parsed.username or parsed.password:
+        raise ValidationAppError("unsupported URL credentials", "链接格式不正确。")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValidationAppError("invalid URL port", "链接格式不正确。") from exc
+    if port not in {None, 80, 443}:
+        raise ValidationAppError("unsupported URL port", "链接格式不正确。")
+    host = (parsed.hostname or "").lower()
+    if host not in {"youtube.com", "www.youtube.com", "m.youtube.com"}:
+        raise ValidationAppError("unsupported YouTube channel host", "请输入 YouTube 频道主页链接。")
+
+    path = parsed.path.rstrip("/")
+    if not any(path.startswith(prefix) for prefix in _YOUTUBE_CHANNEL_PREFIXES):
+        raise ValidationAppError("unsupported YouTube channel URL", "请输入 YouTube 频道主页链接。")
+    parts = [part for part in path.split("/") if part]
+    if not parts:
+        raise ValidationAppError("unsupported YouTube channel URL", "请输入 YouTube 频道主页链接。")
+    if any("\\" in part for part in parts):
+        raise ValidationAppError("unsupported YouTube channel URL", "请输入 YouTube 频道主页链接。")
+    first = parts[0]
+    if first.startswith("@"):
+        if len(parts) not in {1, 2} or (len(parts) == 2 and parts[1] != "videos"):
+            raise ValidationAppError("unsupported YouTube channel URL", "请输入频道的视频主页链接。")
+    elif first in {"channel", "c", "user"}:
+        if len(parts) not in {2, 3} or (len(parts) == 3 and parts[2] != "videos"):
+            raise ValidationAppError("unsupported YouTube channel URL", "请输入频道的视频主页链接。")
+    else:
+        raise ValidationAppError("unsupported YouTube channel URL", "请输入 YouTube 频道主页链接。")
+    normalized_path = "/" + "/".join(parts)
+    if normalized_path.rstrip("/").split("/")[-1] != "videos":
+        normalized_path += "/videos"
+    return urlunparse(parsed._replace(scheme="https", netloc="www.youtube.com", path=normalized_path, params="", query="", fragment=""))
+
+
+def _parse_ytdlp_json_lines(stdout: str) -> list[dict[str, Any]]:
+    payloads: list[dict[str, Any]] = []
+    stripped = stdout.strip()
+    if not stripped:
+        return payloads
+    if "\n" in stripped:
+        for line in stripped.splitlines():
+            if not line.strip():
+                continue
+            payloads.append(_json_object(line))
+        return payloads
+    if stripped.startswith("{"):
+        payload = _json_object(stripped)
+        entries = payload.get("entries")
+        if isinstance(entries, list):
+            return [entry for entry in entries if isinstance(entry, dict)]
+        return [payload]
+    if stripped.startswith("["):
+        payload = json.loads(stripped)
+        if not isinstance(payload, list):
+            raise ProviderAppError("invalid yt-dlp JSON output")
+        return [entry for entry in payload if isinstance(entry, dict)]
+    for line in stripped.splitlines():
+        if not line.strip():
+            continue
+        payloads.append(_json_object(line))
+    return payloads
+
+
+def _json_object(raw: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ProviderAppError("invalid yt-dlp JSON output") from exc
+    if not isinstance(payload, dict):
+        raise ProviderAppError("invalid yt-dlp JSON output")
+    return payload
+
+
+def _string_value(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _number_value(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float):
+        return float(value)
+    return None
+
+
+def _redact_error_text(value: str) -> str:
+    return _SECRET_TEXT_RE.sub("[已隐藏敏感信息]", value)

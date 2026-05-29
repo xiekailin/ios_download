@@ -111,6 +111,13 @@ public struct APIClient: Sendable, ClientAPI {
         return response.data.toDomain()
     }
 
+    public func scanYouTubeChannelMemberVideos(url: String, maxItems: Int, token: String) async throws -> YouTubeChannelMemberVideosScanResult {
+        let endpoint = baseURL.appending(path: "/api/v1/youtube/channel/member-videos/scan")
+        let payload = YouTubeChannelMemberVideosScanRequest(url: url, maxItems: maxItems)
+        let response: DataEnvelope<YouTubeChannelMemberVideosScanDTO> = try await send(endpoint: endpoint, method: "POST", body: payload, bearerToken: token)
+        return response.data.toDomain()
+    }
+
     public func cancelJob(id: String, token: String) async throws -> Job {
         let endpoint = baseURL
             .appending(path: "/api/v1/jobs")
@@ -567,6 +574,16 @@ private struct CreateJobRequest: Encodable {
     }
 }
 
+private struct YouTubeChannelMemberVideosScanRequest: Encodable {
+    let url: String
+    let maxItems: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case url
+        case maxItems = "max_items"
+    }
+}
+
 private struct UpdateJobPriorityRequest: Encodable {
     let priority: Int
 }
@@ -698,6 +715,94 @@ private struct YouTubeCookieStatusDTO: Decodable {
 
     func toDomain() -> YouTubeCookieStatus {
         YouTubeCookieStatus(isConfigured: isConfigured, fileSize: fileSize, updatedAt: updatedAt)
+    }
+}
+
+private struct YouTubeChannelMemberVideosScanDTO: Decodable {
+    let sourceURL: String
+    let normalizedURL: String
+    let channelID: String?
+    let channelTitle: String?
+    let scannedCount: Int
+    let memberOnlyCount: Int
+    let items: [YouTubeChannelMemberVideoDTO]
+
+    private enum CodingKeys: String, CodingKey {
+        case sourceURL = "source_url"
+        case normalizedURL = "normalized_url"
+        case channelID = "channel_id"
+        case channelTitle = "channel_title"
+        case scannedCount = "scanned_count"
+        case memberOnlyCount = "member_only_count"
+        case items
+    }
+
+    func toDomain() -> YouTubeChannelMemberVideosScanResult {
+        YouTubeChannelMemberVideosScanResult(
+            sourceURL: sourceURL,
+            normalizedURL: normalizedURL,
+            channelID: channelID,
+            channelTitle: channelTitle,
+            scannedCount: scannedCount,
+            memberOnlyCount: memberOnlyCount,
+            items: items.map { $0.toDomain() }
+        )
+    }
+}
+
+private struct YouTubeChannelMemberVideoDTO: Decodable {
+    let videoID: String
+    let url: String
+    let title: String?
+    let thumbnailURL: String?
+    let durationSeconds: Double?
+    let uploadDate: String?
+    let availability: String
+    let channel: String?
+    let uploaderID: String?
+    let activeJobID: String?
+    let completedJobID: String?
+    let existingArtifactID: String?
+    let existingFileName: String?
+    let existingLocalPath: String?
+    let canReuseExisting: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case videoID = "video_id"
+        case url
+        case title
+        case thumbnailURL = "thumbnail_url"
+        case durationSeconds = "duration_seconds"
+        case uploadDate = "upload_date"
+        case availability
+        case channel
+        case uploaderID = "uploader_id"
+        case activeJobID = "active_job_id"
+        case completedJobID = "completed_job_id"
+        case existingArtifactID = "existing_artifact_id"
+        case existingFileName = "existing_file_name"
+        case existingLocalPath = "existing_local_path"
+        case canReuseExisting = "can_reuse_existing"
+    }
+
+    func toDomain() -> YouTubeChannelMemberVideo {
+        YouTubeChannelMemberVideo(
+            videoID: videoID,
+            url: url,
+            title: title,
+            thumbnailURL: thumbnailURL,
+            durationSeconds: durationSeconds,
+            uploadDate: uploadDate,
+            availability: availability,
+            channel: channel,
+            uploaderID: uploaderID,
+            activeJobID: activeJobID,
+            completedJobID: completedJobID,
+            existingArtifactID: existingArtifactID,
+            existingFileName: existingFileName,
+            existingLocalPath: existingLocalPath,
+            canReuseExisting: canReuseExisting
+        )
     }
 }
 

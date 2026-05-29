@@ -227,6 +227,108 @@ public struct YouTubeCookieStatus: Codable, Sendable, Equatable {
     }
 }
 
+public struct YouTubeChannelMemberVideo: Codable, Identifiable, Sendable, Equatable {
+    public let videoID: String
+    public let url: String
+    public let title: String?
+    public let thumbnailURL: String?
+    public let durationSeconds: Double?
+    public let uploadDate: String?
+    public let availability: String
+    public let channel: String?
+    public let uploaderID: String?
+    public let activeJobID: String?
+    public let completedJobID: String?
+    public let existingArtifactID: String?
+    public let existingFileName: String?
+    public let existingLocalPath: String?
+    public let canReuseExisting: Bool
+
+    public var id: String { videoID }
+
+    public init(
+        videoID: String,
+        url: String,
+        title: String?,
+        thumbnailURL: String?,
+        durationSeconds: Double?,
+        uploadDate: String?,
+        availability: String,
+        channel: String?,
+        uploaderID: String?,
+        activeJobID: String?,
+        completedJobID: String?,
+        existingArtifactID: String?,
+        existingFileName: String?,
+        existingLocalPath: String?,
+        canReuseExisting: Bool
+    ) {
+        self.videoID = videoID
+        self.url = url
+        self.title = title
+        self.thumbnailURL = thumbnailURL
+        self.durationSeconds = durationSeconds
+        self.uploadDate = uploadDate
+        self.availability = availability
+        self.channel = channel
+        self.uploaderID = uploaderID
+        self.activeJobID = activeJobID
+        self.completedJobID = completedJobID
+        self.existingArtifactID = existingArtifactID
+        self.existingFileName = existingFileName
+        self.existingLocalPath = existingLocalPath
+        self.canReuseExisting = canReuseExisting
+    }
+
+    public var displayTitle: String {
+        title?.isEmpty == false ? title! : url
+    }
+
+    public var durationText: String? {
+        guard let durationSeconds else { return nil }
+        let total = max(Int(durationSeconds.rounded()), 0)
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let seconds = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%d:%02d", minutes, seconds)
+    }
+
+    public var isMemberOnly: Bool {
+        availability == "subscriber_only"
+    }
+}
+
+public struct YouTubeChannelMemberVideosScanResult: Codable, Sendable, Equatable {
+    public let sourceURL: String
+    public let normalizedURL: String
+    public let channelID: String?
+    public let channelTitle: String?
+    public let scannedCount: Int
+    public let memberOnlyCount: Int
+    public let items: [YouTubeChannelMemberVideo]
+
+    public init(
+        sourceURL: String,
+        normalizedURL: String,
+        channelID: String?,
+        channelTitle: String?,
+        scannedCount: Int,
+        memberOnlyCount: Int,
+        items: [YouTubeChannelMemberVideo]
+    ) {
+        self.sourceURL = sourceURL
+        self.normalizedURL = normalizedURL
+        self.channelID = channelID
+        self.channelTitle = channelTitle
+        self.scannedCount = scannedCount
+        self.memberOnlyCount = memberOnlyCount
+        self.items = items
+    }
+}
+
 public struct DeleteHistoryResult: Codable, Sendable, Equatable {
     public let deletedCount: Int
     public let skippedActiveCount: Int

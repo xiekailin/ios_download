@@ -136,6 +136,7 @@ struct XDownloaderMacApp: App {
     @State private var pendingDeleteJob: Job?
     @State private var isClearHistoryConfirmationPresented = false
     @State private var isCreatePanelPresented = false
+    @State private var isYouTubeChannelScanPanelPresented = false
     @State private var jobSearchText = ""
     @State private var selectedMaterialFilter: MaterialLibraryFilter = .all
     @State private var currentPreview: JobPreview?
@@ -160,6 +161,7 @@ struct XDownloaderMacApp: App {
     @State private var activeQueueActionJobID: Job.ID?
     @State private var isBatchRetryingJobs = false
     @State private var telemetryByJobID: [Job.ID: TransferTelemetry] = [:]
+    @State private var submittingYouTubeChannelVideoIDs: Set<YouTubeChannelMemberVideo.ID> = []
     @State private var downloadActivityAssertion = MacDownloadActivityAssertion()
     private static let localSettings = makeLocalSettings()
     private static let localSecret = localSettings.localBackendSecret
@@ -1269,6 +1271,30 @@ struct XDownloaderMacApp: App {
         }
     }
 
+    private func scanYouTubeChannelMemberVideos() {
+        Task {
+            _ = await controller.scanYouTubeChannelMemberVideos(store: store)
+        }
+    }
+
+    private func submitYouTubeChannelMemberVideo(_ video: YouTubeChannelMemberVideo) {
+        guard !submittingYouTubeChannelVideoIDs.contains(video.id) else { return }
+        submittingYouTubeChannelVideoIDs.insert(video.id)
+        Task {
+            let job = await controller.submitYouTubeChannelMemberVideo(video, store: store)
+            if let job {
+                selectedJobID = job.id
+            }
+            submittingYouTubeChannelVideoIDs.remove(video.id)
+        }
+    }
+
+    private func existingJob(for video: YouTubeChannelMemberVideo) -> Job? {
+        store.jobs.first { job in
+            job.sourceURL == video.url || job.normalizedURL == video.url
+        }
+    }
+
     private func openExistingPreviewFile() {
         guard let localPath = currentPreview?.existingLocalPath else { return }
         if !fileExporter.openInDefaultApp(URL(fileURLWithPath: localPath)) {
@@ -1599,6 +1625,191 @@ struct XDownloaderMacApp: App {
         .background(MacNativeStyle.panelBackground)
     }
 
+    private func youtubeChannelScanPanel() -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Label("扫描频道会员视频", systemImage: "person.crop.rectangle.stack")
+                    .font(.title3.weight(.semibold))
+                Spacer()
+                if store.backendHealthStatus == .unhealthy {
+                    Label("后端未连接", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("频道主页")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    TextField("https://www.youtube.com/@NDWTB/videos", text: $store.youtubeChannelDraftURL)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.large)
+                    Button(action: scanYouTubeChannelMemberVideos) {
+                        Label(store.isYouTubeChannelScanning ? "扫描中…" : "扫描会员视频", systemImage: "magnifyingglass")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(store.isYouTubeChannelScanning || store.backendHealthStatus == .unhealthy)
+                }
+            }
+
+            if let message = store.youtubeChannelScanErrorMessage {
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+
+            Divider()
+
+            youtubeChannelScanResults
+
+            HStack {
+                if let result = store.youtubeChannelScanResult {
+                    Text("已扫描 \(result.scannedCount) 个视频，找到 \(result.memberOnlyCount) 个会员视频")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("关闭") {
+                    isYouTubeChannelScanPanelPresented = false
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 760, height: 620, alignment: .topLeading)
+        .background(MacNativeStyle.panelBackground)
+    }
+
+    @ViewBuilder
+    private var youtubeChannelScanResults: some View {
+        if store.isYouTubeChannelScanning {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("正在读取频道视频，这一步会使用你的 YouTube 登录状态。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let result = store.youtubeChannelScanResult, !result.items.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(result.channelTitle ?? "YouTube 频道")
+                            .font(.headline)
+                        Text(result.normalizedURL)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                }
+
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(result.items) { video in
+                            youtubeChannelVideoRow(video)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        } else {
+            ContentUnavailableView(
+                store.youtubeChannelScanResult == nil ? "还没有扫描频道" : "没有找到会员视频",
+                systemImage: store.youtubeChannelScanResult == nil ? "person.crop.rectangle.stack" : "lock.slash",
+                description: Text(store.youtubeChannelScanResult == nil ? "输入 YouTube 频道主页后开始扫描。" : "这个范围内没有识别到会员限定视频。")
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func youtubeChannelVideoRow(_ video: YouTubeChannelMemberVideo) -> some View {
+        let job = existingJob(for: video)
+        let isSubmitting = submittingYouTubeChannelVideoIDs.contains(video.id)
+        return HStack(alignment: .top, spacing: 12) {
+            AsyncImage(url: video.thumbnailURL.flatMap(URL.init(string:))) { image in
+                image
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } placeholder: {
+                RoundedRectangle(cornerRadius: MacNativeStyle.cornerRadius)
+                    .fill(Color.secondary.opacity(0.12))
+                    .overlay(Image(systemName: "play.rectangle").foregroundStyle(.secondary))
+            }
+            .frame(width: 112, height: 64)
+            .clipShape(RoundedRectangle(cornerRadius: MacNativeStyle.cornerRadius))
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Label("会员", systemImage: "lock.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    if let durationText = video.durationText {
+                        Text(durationText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let uploaderID = video.uploaderID {
+                        Text(uploaderID)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text(video.displayTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+                Text(video.url)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .trailing, spacing: 8) {
+                if let job {
+                    Label(jobStatusTitle(job.status), systemImage: MacNativeStyle.statusSymbol(job.status))
+                        .font(.caption)
+                        .foregroundStyle(MacNativeStyle.statusColor(job.status))
+                } else if video.canReuseExisting {
+                    Label("已下载", systemImage: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+                Button {
+                    submitYouTubeChannelMemberVideo(video)
+                } label: {
+                    Label(channelVideoActionTitle(video: video, job: job, isSubmitting: isSubmitting), systemImage: channelVideoActionSymbol(video: video, job: job, isSubmitting: isSubmitting))
+                }
+                .buttonStyle(.bordered)
+                .disabled(isSubmitting || job?.status.isTerminal == false || store.backendHealthStatus == .unhealthy)
+            }
+        }
+        .padding(10)
+        .background(MacNativeStyle.insetBackground, in: RoundedRectangle(cornerRadius: MacNativeStyle.cornerRadius))
+        .overlay(
+            RoundedRectangle(cornerRadius: MacNativeStyle.cornerRadius)
+                .stroke(MacNativeStyle.border, lineWidth: 1)
+        )
+    }
+
+    private func channelVideoActionTitle(video: YouTubeChannelMemberVideo, job: Job?, isSubmitting: Bool) -> String {
+        if isSubmitting { return "添加中" }
+        if let job, !job.status.isTerminal { return "处理中" }
+        if video.canReuseExisting || job?.status == .completed { return "重新下载" }
+        return "下载"
+    }
+
+    private func channelVideoActionSymbol(video: YouTubeChannelMemberVideo, job: Job?, isSubmitting: Bool) -> String {
+        if isSubmitting { return "clock" }
+        if let job, !job.status.isTerminal { return "arrow.down.circle.fill" }
+        if video.canReuseExisting || job?.status == .completed { return "arrow.clockwise" }
+        return "arrow.down.circle"
+    }
+
     private func previewConfirmationCard(_ preview: JobPreview) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 12) {
@@ -1853,6 +2064,15 @@ struct XDownloaderMacApp: App {
                     .accessibilityLabel("设置")
 
                     Button {
+                        isYouTubeChannelScanPanelPresented = true
+                    } label: {
+                        Label("扫描频道", systemImage: "person.crop.rectangle.stack")
+                            .labelStyle(.iconOnly)
+                    }
+                    .accessibilityLabel("扫描频道会员视频")
+                    .disabled(store.backendHealthStatus == .unhealthy)
+
+                    Button {
                         Task { await controller.refreshJobs(store: store) }
                     } label: {
                         Label("刷新素材库", systemImage: "arrow.clockwise")
@@ -1891,6 +2111,9 @@ struct XDownloaderMacApp: App {
             }
             .sheet(isPresented: $isCreatePanelPresented, onDismiss: resetPreviewState) {
                 createTaskPanel()
+            }
+            .sheet(isPresented: $isYouTubeChannelScanPanelPresented) {
+                youtubeChannelScanPanel()
             }
             .confirmationDialog(
                 "清理全部历史？",

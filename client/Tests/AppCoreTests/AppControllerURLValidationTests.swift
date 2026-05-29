@@ -91,3 +91,15 @@ import Testing
     #expect(!AppController.isValidSupportedSourceURL("https://youtu.be/"))
     #expect(!AppController.isValidSupportedSourceURL("https://youtu.be/shorts/GEFehFHg_os"))
 }
+
+@Test func appControllerAcceptsYouTubeChannelVideoHomeURLs() {
+    #expect(AppController.isValidYouTubeChannelURL("https://www.youtube.com/@NDWTB/videos"))
+    #expect(AppController.isValidYouTubeChannelURL("https://youtube.com/@NDWTB"))
+    #expect(AppController.isValidYouTubeChannelURL("https://www.youtube.com/channel/UCUXYZ12345678901/videos"))
+    #expect(AppController.isValidYouTubeChannelURL("https://www.youtube.com/c/demo/videos"))
+    #expect(AppController.isValidYouTubeChannelURL("https://www.youtube.com/user/demo/videos"))
+    #expect(!AppController.isValidYouTubeChannelURL("https://www.youtube.com/watch?v=TkORs79p-es"))
+    #expect(!AppController.isValidYouTubeChannelURL("https://www.youtube.com/playlist?list=abc"))
+    #expect(!AppController.isValidYouTubeChannelURL("https://example.com/@NDWTB/videos"))
+    #expect(!AppController.isValidYouTubeChannelURL("https://user:pass@www.youtube.com/@NDWTB/videos"))
+}

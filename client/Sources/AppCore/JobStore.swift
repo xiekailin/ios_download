@@ -11,8 +11,12 @@ public final class JobStore {
     public var settings: AppSettings
     public var draftURL: String = ""
     public var batchDraftText: String = ""
+    public var youtubeChannelDraftURL: String = ""
     public var isLoading = false
+    public private(set) var isYouTubeChannelScanning = false
     public var errorMessage: String?
+    public private(set) var youtubeChannelScanErrorMessage: String?
+    public private(set) var youtubeChannelScanResult: YouTubeChannelMemberVideosScanResult?
     public private(set) var backendHealthStatus: BackendHealthStatus = .unknown
     public private(set) var youtubeCookieStatus: YouTubeCookieStatus?
     public var isPolling = false
@@ -73,6 +77,18 @@ public final class JobStore {
 
     public func setLoading(_ value: Bool) {
         isLoading = value
+    }
+
+    public func setYouTubeChannelScanning(_ value: Bool) {
+        isYouTubeChannelScanning = value
+    }
+
+    public func setYouTubeChannelScanResult(_ result: YouTubeChannelMemberVideosScanResult?) {
+        youtubeChannelScanResult = result
+    }
+
+    public func setYouTubeChannelScanError(_ message: String?) {
+        youtubeChannelScanErrorMessage = message
     }
 
     public func setPolling(_ value: Bool) {

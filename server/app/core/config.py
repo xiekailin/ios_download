@@ -133,7 +133,7 @@ def _performance_direct_download_defaults(mode: str) -> int:
             return 4
 
 
-def _is_youtube_url(source_url: str) -> bool:
+def _is_youtube_url(source_url: str, *, allow_channel: bool = False) -> bool:
     parsed = urlparse(source_url.strip())
     if parsed.scheme not in {"http", "https"}:
         return False
@@ -142,7 +142,15 @@ def _is_youtube_url(source_url: str) -> bool:
     if host in {"youtube.com", "www.youtube.com", "m.youtube.com"}:
         if path == "/watch":
             return bool(dict(parse_qsl(parsed.query, keep_blank_values=True)).get("v"))
-        return path.startswith("/shorts/") and bool(path.removeprefix("/shorts/").split("/", maxsplit=1)[0])
+        if path.startswith("/shorts/"):
+            return bool(path.removeprefix("/shorts/").split("/", maxsplit=1)[0])
+        if allow_channel:
+            return (
+                path.startswith("/@")
+                or path.startswith("/channel/")
+                or path.startswith("/c/")
+                or path.startswith("/user/")
+            )
     return host == "youtu.be" and bool(parsed.path.strip("/")) and "/" not in parsed.path.strip("/")
 
 
@@ -203,8 +211,8 @@ class Settings:
             return []
         return ["--proxy", self.ytdlp_proxy]
 
-    def youtube_runtime_args(self, source_url: str) -> list[str]:
-        if not _is_youtube_url(source_url):
+    def youtube_runtime_args(self, source_url: str, *, allow_channel: bool = False) -> list[str]:
+        if not _is_youtube_url(source_url, allow_channel=allow_channel):
             return []
         args: list[str] = []
         if self.youtube_js_runtime:
@@ -213,8 +221,8 @@ class Settings:
             args.extend(["--remote-components", self.youtube_remote_components])
         return args
 
-    def youtube_cookie_retry_args(self, source_url: str) -> list[str]:
-        if not _is_youtube_url(source_url) or self.youtube_cookies_disabled:
+    def youtube_cookie_retry_args(self, source_url: str, *, allow_channel: bool = False) -> list[str]:
+        if not _is_youtube_url(source_url, allow_channel=allow_channel) or self.youtube_cookies_disabled:
             return []
         args: list[str] = []
         if self.youtube_js_runtime:

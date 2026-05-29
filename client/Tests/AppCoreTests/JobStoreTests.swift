@@ -52,6 +52,54 @@ private func makeJob(id: String, sourceURL: String = "https://x.com/demo/status/
     }
 }
 
+@Test func jobStoreTracksYouTubeChannelScanStateIndependently() async throws {
+    let store = await MainActor.run { JobStore() }
+    let result = YouTubeChannelMemberVideosScanResult(
+        sourceURL: "https://www.youtube.com/@NDWTB/videos",
+        normalizedURL: "https://www.youtube.com/@NDWTB/videos",
+        channelID: "channel-1",
+        channelTitle: "脑洞乌托邦",
+        scannedCount: 2,
+        memberOnlyCount: 1,
+        items: [
+            YouTubeChannelMemberVideo(
+                videoID: "TkORs79p-es",
+                url: "https://www.youtube.com/watch?v=TkORs79p-es",
+                title: "会员视频",
+                thumbnailURL: nil,
+                durationSeconds: 734,
+                uploadDate: nil,
+                availability: "subscriber_only",
+                channel: "脑洞乌托邦",
+                uploaderID: "@NDWTB",
+                activeJobID: nil,
+                completedJobID: nil,
+                existingArtifactID: nil,
+                existingFileName: nil,
+                existingLocalPath: nil,
+                canReuseExisting: false
+            )
+        ]
+    )
+    await MainActor.run {
+        #expect(!store.isYouTubeChannelScanning)
+        store.youtubeChannelDraftURL = "https://www.youtube.com/@NDWTB/videos"
+        store.setYouTubeChannelScanning(true)
+        store.setLoading(true)
+        store.setYouTubeChannelScanResult(result)
+        store.setYouTubeChannelScanError("扫描失败")
+        #expect(store.isYouTubeChannelScanning)
+        #expect(store.isLoading)
+        #expect(store.youtubeChannelScanResult?.memberOnlyCount == 1)
+        #expect(store.youtubeChannelScanErrorMessage == "扫描失败")
+        store.setYouTubeChannelScanning(false)
+        store.setYouTubeChannelScanError(nil)
+        #expect(!store.isYouTubeChannelScanning)
+        #expect(store.isLoading)
+        #expect(store.youtubeChannelScanErrorMessage == nil)
+    }
+}
+
 @Test func jobStoreUpsertReplacesExistingJob() async throws {
     let store = await MainActor.run { JobStore() }
     let now = Date()

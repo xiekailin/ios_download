@@ -14,6 +14,7 @@ from app.services.database import Database
 from app.services.devices import DeviceService, RegisterRateLimiter
 from app.services.jobs import BackgroundJobRunner, JobService
 from app.services.repositories import ArtifactRepository, DeviceRepository, JobEventRepository, JobRepository, RegisterAttemptRepository
+from app.services.youtube_channel_scan import YouTubeChannelScanService
 from app.domain.models import JobType
 from app.workers.audio_separation_job_worker import AudioSeparationJobWorker
 from app.workers.download_job_worker import DownloadJobWorker
@@ -44,6 +45,7 @@ class AppContainer:
     device_service: DeviceService
     job_service: JobService
     artifact_service: ArtifactService
+    youtube_channel_scan_service: YouTubeChannelScanService
 
     def close(self) -> None:
         self.job_service.close()
@@ -97,6 +99,12 @@ def build_container() -> AppContainer:
         ),
         job_service=job_service,
         artifact_service=ArtifactService(settings, artifact_repository, job_repository),
+        youtube_channel_scan_service=YouTubeChannelScanService(
+            settings=settings,
+            jobs=job_repository,
+            artifacts=artifact_repository,
+            local_artifact_path=job_service.safe_local_artifact_path,
+        ),
     )
     job_service.recover_interrupted_jobs()
     return container

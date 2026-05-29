@@ -6,7 +6,7 @@ from app.api.deps import AppContainer, get_container, get_current_device
 from app.core.errors import AuthorizationError
 from app.domain.models import Device, Platform
 from app.schemas.responses import DataResponse
-from app.schemas.youtube import YouTubeCookieStatusResponse
+from app.schemas.youtube import YouTubeChannelMemberVideosScanRequest, YouTubeChannelMemberVideosScanResponse, YouTubeCookieStatusResponse
 from app.services.youtube_cookies import YouTubeCookieService, YouTubeCookieStatus
 
 router = APIRouter(prefix="/youtube", tags=["youtube"])
@@ -54,3 +54,18 @@ def delete_youtube_cookies(
     _require_cookie_manager(device)
     service = YouTubeCookieService(app_container.settings)
     return {"data": _response(service.delete())}
+
+
+@router.post("/channel/member-videos/scan", response_model=DataResponse[YouTubeChannelMemberVideosScanResponse])
+def scan_youtube_channel_member_videos(
+    payload: YouTubeChannelMemberVideosScanRequest,
+    device: Device = Depends(get_current_device),
+    app_container: AppContainer = Depends(get_container),
+) -> dict[str, YouTubeChannelMemberVideosScanResponse]:
+    result = app_container.youtube_channel_scan_service.scan_member_videos(
+        device=device,
+        channel_url=payload.url,
+        max_items=payload.max_items,
+        start_index=payload.start_index,
+    )
+    return {"data": YouTubeChannelMemberVideosScanResponse.model_validate(result)}

@@ -96,6 +96,35 @@ actor MockAPIClient: ClientAPI {
     var previewedURLs: [String] = []
     var youtubeCookieStatusResult = YouTubeCookieStatus(isConfigured: false, fileSize: nil, updatedAt: nil)
     var youtubeCookieStatusCalls = 0
+    var youtubeChannelScanResult = YouTubeChannelMemberVideosScanResult(
+        sourceURL: "https://www.youtube.com/@NDWTB/videos",
+        normalizedURL: "https://www.youtube.com/@NDWTB/videos",
+        channelID: "channel-1",
+        channelTitle: "脑洞乌托邦",
+        scannedCount: 1,
+        memberOnlyCount: 1,
+        items: [
+            YouTubeChannelMemberVideo(
+                videoID: "TkORs79p-es",
+                url: "https://www.youtube.com/watch?v=TkORs79p-es",
+                title: "会员视频",
+                thumbnailURL: nil,
+                durationSeconds: 734,
+                uploadDate: nil,
+                availability: "subscriber_only",
+                channel: "脑洞乌托邦",
+                uploaderID: "@NDWTB",
+                activeJobID: nil,
+                completedJobID: nil,
+                existingArtifactID: nil,
+                existingFileName: nil,
+                existingLocalPath: nil,
+                canReuseExisting: false
+            )
+        ]
+    )
+    var scannedYouTubeChannelURLs: [String] = []
+    var youtubeChannelScanError: Error?
     var jobLogsResult = JobLogsResult(jobID: "job-1", items: [])
     var requestedLogJobIDs: [String] = []
     var uploadedYouTubeCookieFileURLs: [URL] = []
@@ -170,6 +199,14 @@ actor MockAPIClient: ClientAPI {
         return YouTubeCookieStatus(isConfigured: false, fileSize: nil, updatedAt: nil)
     }
 
+    func scanYouTubeChannelMemberVideos(url: String, maxItems: Int, token: String) async throws -> YouTubeChannelMemberVideosScanResult {
+        scannedYouTubeChannelURLs.append(url)
+        if let youtubeChannelScanError {
+            throw youtubeChannelScanError
+        }
+        return youtubeChannelScanResult
+    }
+
     func listJobs(token: String) async throws -> [Job] {
         jobs
     }
@@ -196,6 +233,14 @@ actor MockAPIClient: ClientAPI {
 
     func setYouTubeCookieStatusResult(_ result: YouTubeCookieStatus) {
         youtubeCookieStatusResult = result
+    }
+
+    func setYouTubeChannelScanResult(_ result: YouTubeChannelMemberVideosScanResult) {
+        youtubeChannelScanResult = result
+    }
+
+    func setYouTubeChannelScanError(_ error: Error?) {
+        youtubeChannelScanError = error
     }
 
     func setJobLogsResult(_ result: JobLogsResult) {
@@ -524,6 +569,81 @@ func makeStore(apiBaseURL: URL = URL(string: "http://127.0.0.1:18767")!, bootstr
         #expect(store.draftURL.isEmpty)
     }
     #expect(await apiClient.createJobCalls == 1)
+}
+
+@Test func appControllerScansYouTubeChannelMemberVideosAfterRegistration() async throws {
+    let registration = DeviceRegistration(deviceID: "device-1", accessToken: "token-1")
+    let apiClient = MockAPIClient(registration: registration, jobs: [makeJob()])
+    let controller = await makeController(apiClient: apiClient)
+    let store = await makeStore()
+
+    await MainActor.run {
+        store.youtubeChannelDraftURL = "https://www.youtube.com/@NDWTB/videos"
+    }
+    let result = await controller.scanYouTubeChannelMemberVideos(store: store)
+
+    await MainActor.run {
+        #expect(result?.memberOnlyCount == 1)
+        #expect(store.youtubeChannelScanResult?.items.first?.videoID == "TkORs79p-es")
+        #expect(store.youtubeChannelScanErrorMessage == nil)
+        #expect(!store.isYouTubeChannelScanning)
+    }
+    #expect(await apiClient.registerCalls == 1)
+    #expect(await apiClient.scannedYouTubeChannelURLs == ["https://www.youtube.com/@NDWTB/videos"])
+}
+
+@Test func appControllerRejectsInvalidYouTubeChannelScanURL() async throws {
+    let registration = DeviceRegistration(deviceID: "device-1", accessToken: "token-1")
+    let apiClient = MockAPIClient(registration: registration, jobs: [makeJob()])
+    let controller = await makeController(apiClient: apiClient)
+    let store = await makeStore()
+
+    await MainActor.run {
+        store.youtubeChannelDraftURL = "https://www.youtube.com/watch?v=TkORs79p-es"
+    }
+    let result = await controller.scanYouTubeChannelMemberVideos(store: store)
+
+    await MainActor.run {
+        #expect(result == nil)
+        #expect(store.youtubeChannelScanErrorMessage == "请输入 YouTube 频道主页链接。")
+    }
+    #expect(await apiClient.scannedYouTubeChannelURLs.isEmpty)
+}
+
+@Test func appControllerSubmitsScannedYouTubeMemberVideo() async throws {
+    let registration = DeviceRegistration(deviceID: "device-1", accessToken: "token-1")
+    let job = makeJob(id: "job-1")
+    let apiClient = MockAPIClient(registration: registration, jobs: [job])
+    let controller = await makeController(apiClient: apiClient)
+    let store = await makeStore()
+    let video = YouTubeChannelMemberVideo(
+        videoID: "TkORs79p-es",
+        url: "https://www.youtube.com/watch?v=TkORs79p-es",
+        title: "会员视频",
+        thumbnailURL: nil,
+        durationSeconds: 734,
+        uploadDate: nil,
+        availability: "subscriber_only",
+        channel: "脑洞乌托邦",
+        uploaderID: "@NDWTB",
+        activeJobID: nil,
+        completedJobID: nil,
+        existingArtifactID: nil,
+        existingFileName: nil,
+        existingLocalPath: nil,
+        canReuseExisting: false
+    )
+
+    let submitted = await controller.submitYouTubeChannelMemberVideo(video, store: store)
+
+    await MainActor.run {
+        #expect(submitted?.id == "job-1")
+        #expect(store.jobs.map(\.id) == ["job-1"])
+        #expect(store.errorMessage == nil)
+        #expect(store.isPolling)
+    }
+    #expect(await apiClient.createdJobURLs == ["https://www.youtube.com/watch?v=TkORs79p-es"])
+    #expect(await apiClient.createdJobPreferredQualities == ["720p"])
 }
 
 @Test func submitCurrentURLExtractsDouyinURLFromShareText() async throws {
