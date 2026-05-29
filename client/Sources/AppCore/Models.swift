@@ -337,7 +337,7 @@ public struct YouTubeChannelMemberVideosScanResult: Codable, Sendable, Equatable
             channelID: channelID ?? next.channelID,
             channelTitle: channelTitle ?? next.channelTitle,
             scannedCount: scannedCount + next.scannedCount,
-            memberOnlyCount: mergedItems.count,
+            memberOnlyCount: mergedItems.filter(\.isMemberOnly).count,
             items: mergedItems
         )
     }

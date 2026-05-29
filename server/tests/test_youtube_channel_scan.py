@@ -69,7 +69,7 @@ class YouTubeChannelScanTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 401)
 
-    def test_scan_member_videos_uses_ytdlp_metadata_and_filters_subscriber_only_entries(self) -> None:
+    def test_scan_member_videos_uses_ytdlp_metadata_and_returns_regular_entries(self) -> None:
         self.container.settings.ytdlp_proxy = "http://127.0.0.1:7897"
         self.container.settings.youtube_cookies_from_browser = "chrome"
         stdout = "\n".join(
@@ -112,10 +112,14 @@ class YouTubeChannelScanTests(unittest.TestCase):
         self.assertEqual(data["normalized_url"], "https://www.youtube.com/@NDWTB/videos")
         self.assertEqual(data["scanned_count"], 2)
         self.assertEqual(data["member_only_count"], 1)
-        self.assertEqual(len(data["items"]), 1)
+        self.assertEqual(len(data["items"]), 2)
         self.assertEqual(data["items"][0]["video_id"], "TkORs79p-es")
         self.assertEqual(data["items"][0]["url"], "https://www.youtube.com/watch?v=TkORs79p-es")
         self.assertEqual(data["items"][0]["availability"], "subscriber_only")
+        self.assertEqual(data["items"][1]["video_id"], "public12345")
+        self.assertEqual(data["items"][1]["title"], "公开视频")
+        self.assertEqual(data["items"][1]["availability"], "public")
+        self.assertFalse(data["items"][1]["can_reuse_existing"])
         command = run_mock.call_args.args[0]
         self.assertIn("--dump-json", command)
         self.assertIn("--skip-download", command)

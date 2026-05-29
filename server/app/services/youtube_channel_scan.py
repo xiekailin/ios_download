@@ -84,6 +84,7 @@ class YouTubeChannelScanService:
         channel_id: str | None = None
         channel_title: str | None = None
         scanned_count = 0
+        member_only_count = 0
         local_video_files = self._local_video_files() if device.platform == Platform.MACOS and not self._settings.cloud_mode else {}
 
         for payload in payloads:
@@ -94,8 +95,8 @@ class YouTubeChannelScanService:
             channel_id = channel_id or _string_value(payload.get("channel_id"))
             channel_title = channel_title or _string_value(payload.get("channel"))
             availability = _string_value(payload.get("availability")) or ""
-            if availability not in _MEMBER_ONLY_AVAILABILITY:
-                continue
+            if availability in _MEMBER_ONLY_AVAILABILITY:
+                member_only_count += 1
             items.append(
                 self._member_video_from_payload(
                     payload,
@@ -112,7 +113,7 @@ class YouTubeChannelScanService:
             channel_id=channel_id,
             channel_title=channel_title,
             scanned_count=scanned_count,
-            member_only_count=len(items),
+            member_only_count=member_only_count,
             items=items,
         )
 

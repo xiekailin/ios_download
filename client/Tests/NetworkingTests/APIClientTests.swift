@@ -307,6 +307,23 @@ struct APIClientTests {
             "existing_file_name": "member.webm",
             "existing_local_path": "/tmp/member.webm",
             "can_reuse_existing": true
+          },
+          {
+            "video_id": "public12345",
+            "url": "https://www.youtube.com/watch?v=public12345",
+            "title": "公开视频",
+            "thumbnail_url": null,
+            "duration_seconds": null,
+            "upload_date": null,
+            "availability": "public",
+            "channel": "脑洞乌托邦",
+            "uploader_id": "@NDWTB",
+            "active_job_id": null,
+            "completed_job_id": null,
+            "existing_artifact_id": null,
+            "existing_file_name": null,
+            "existing_local_path": null,
+            "can_reuse_existing": false
           }
         ]
       }
@@ -333,6 +350,9 @@ struct APIClientTests {
     #expect(result.items[0].videoID == "TkORs79p-es")
     #expect(result.items[0].completedJobID == "job-1")
     #expect(result.items[0].canReuseExisting)
+    #expect(result.items[1].videoID == "public12345")
+    #expect(!result.items[1].isMemberOnly)
+    #expect(!result.items[1].canReuseExisting)
 }
 
 @Test func apiClientListsJobLogs() async throws {

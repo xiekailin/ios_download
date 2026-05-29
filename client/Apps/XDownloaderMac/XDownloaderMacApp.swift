@@ -128,6 +128,36 @@ private struct TransferSpeedSparkline: View {
     }
 }
 
+private enum YouTubeVideoVisibilityFilter: String, CaseIterable, Identifiable, Hashable {
+    case all
+    case memberOnly
+    case regular
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all:
+            return "全部"
+        case .memberOnly:
+            return "会员"
+        case .regular:
+            return "普通"
+        }
+    }
+
+    func includes(_ video: YouTubeChannelMemberVideo) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .memberOnly:
+            return video.isMemberOnly
+        case .regular:
+            return !video.isMemberOnly
+        }
+    }
+}
+
 @main
 struct XDownloaderMacApp: App {
     @Environment(\.openWindow) private var openWindow
@@ -162,6 +192,7 @@ struct XDownloaderMacApp: App {
     @State private var isBatchRetryingJobs = false
     @State private var telemetryByJobID: [Job.ID: TransferTelemetry] = [:]
     @State private var submittingYouTubeChannelVideoIDs: Set<YouTubeChannelMemberVideo.ID> = []
+    @State private var youtubeVideoVisibilityFilter: YouTubeVideoVisibilityFilter = .all
     @State private var downloadActivityAssertion = MacDownloadActivityAssertion()
     private static let localSettings = makeLocalSettings()
     private static let localSecret = localSettings.localBackendSecret
@@ -1272,6 +1303,7 @@ struct XDownloaderMacApp: App {
     }
 
     private func scanYouTubeChannelMemberVideos() {
+        youtubeVideoVisibilityFilter = .all
         Task {
             _ = await controller.scanYouTubeChannelMemberVideos(store: store)
         }
@@ -1652,7 +1684,7 @@ struct XDownloaderMacApp: App {
     private func youtubeChannelScanPanel() -> some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Label("扫描会员视频", systemImage: "person.crop.rectangle.stack")
+                Label("扫描视频列表", systemImage: "person.crop.rectangle.stack")
                     .font(.title3.weight(.semibold))
                 Spacer()
                 if store.backendHealthStatus == .unhealthy {
@@ -1690,7 +1722,7 @@ struct XDownloaderMacApp: App {
 
             HStack {
                 if let result = store.youtubeChannelScanResult {
-                    Text("已扫描 \(result.scannedCount) 个视频，找到 \(result.memberOnlyCount) 个会员视频")
+                    Text("已扫描 \(result.scannedCount) 个视频，会员 \(result.memberOnlyCount) 个")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1717,17 +1749,35 @@ struct XDownloaderMacApp: App {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let result = store.youtubeChannelScanResult, !result.items.isEmpty {
+            let filteredItems = result.items.filter { youtubeVideoVisibilityFilter.includes($0) }
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(result.channelTitle ?? "YouTube 视频列表")
-                            .font(.headline)
-                        Text(result.normalizedURL)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(result.channelTitle ?? "YouTube 视频列表")
+                        .font(.headline)
+                    Text(result.normalizedURL)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                HStack(spacing: 8) {
+                    Text("筛选")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Picker("筛选", selection: $youtubeVideoVisibilityFilter) {
+                        ForEach(YouTubeVideoVisibilityFilter.allCases) { filter in
+                            Text(filter.title).tag(filter)
+                        }
                     }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 220)
+
+                    Text("\(filteredItems.count)/\(result.items.count)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
                     Spacer()
                     if !store.youtubeChannelScanReachedEnd {
                         Button(action: scanNextYouTubeChannelMemberVideos) {
@@ -1737,22 +1787,64 @@ struct XDownloaderMacApp: App {
                     }
                 }
 
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach(result.items) { video in
-                            youtubeChannelVideoRow(video)
+                if filteredItems.isEmpty {
+                    ContentUnavailableView(
+                        youtubeVideoVisibilityEmptyTitle,
+                        systemImage: youtubeVideoVisibilityEmptySystemImage,
+                        description: Text(youtubeVideoVisibilityEmptyDescription)
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            ForEach(filteredItems) { video in
+                                youtubeChannelVideoRow(video)
+                            }
                         }
+                        .padding(.vertical, 2)
                     }
-                    .padding(.vertical, 2)
                 }
             }
         } else {
             ContentUnavailableView(
-                store.youtubeChannelScanResult == nil ? "还没有扫描视频列表" : "没有找到会员视频",
-                systemImage: store.youtubeChannelScanResult == nil ? "person.crop.rectangle.stack" : "lock.slash",
-                description: Text(store.youtubeChannelScanResult == nil ? "输入 YouTube 频道主页或播放列表后开始扫描。" : "这个范围内没有识别到会员限定视频。")
+                store.youtubeChannelScanResult == nil ? "还没有扫描视频列表" : "没有找到视频",
+                systemImage: store.youtubeChannelScanResult == nil ? "person.crop.rectangle.stack" : "tray",
+                description: Text(store.youtubeChannelScanResult == nil ? "输入 YouTube 频道主页或播放列表后开始扫描。" : "这个范围内没有可显示的视频。")
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var youtubeVideoVisibilityEmptyTitle: String {
+        switch youtubeVideoVisibilityFilter {
+        case .all:
+            return "没有找到视频"
+        case .memberOnly:
+            return "没有会员视频"
+        case .regular:
+            return "没有普通视频"
+        }
+    }
+
+    private var youtubeVideoVisibilityEmptySystemImage: String {
+        switch youtubeVideoVisibilityFilter {
+        case .all:
+            return "tray"
+        case .memberOnly:
+            return "lock.slash"
+        case .regular:
+            return "play.slash"
+        }
+    }
+
+    private var youtubeVideoVisibilityEmptyDescription: String {
+        switch youtubeVideoVisibilityFilter {
+        case .all:
+            return "这个范围内没有可显示的视频。"
+        case .memberOnly:
+            return "这个范围内没有识别到会员限定视频。"
+        case .regular:
+            return "这个范围内没有识别到普通视频。"
         }
     }
 
@@ -1760,6 +1852,7 @@ struct XDownloaderMacApp: App {
         let job = existingJob(for: video)
         let isSubmitting = submittingYouTubeChannelVideoIDs.contains(video.id)
         let isDownloaded = video.canReuseExisting || video.existingLocalPath != nil || job?.status == .completed
+        let isMemberOnly = video.isMemberOnly
         return HStack(alignment: .top, spacing: 12) {
             AsyncImage(url: video.thumbnailURL.flatMap(URL.init(string:))) { image in
                 image
@@ -1777,9 +1870,9 @@ struct XDownloaderMacApp: App {
 
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
-                    Label("会员", systemImage: "lock.fill")
+                    Label(isMemberOnly ? "会员" : "普通", systemImage: isMemberOnly ? "lock.fill" : "play.rectangle")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(isMemberOnly ? Color.orange : Color.secondary)
                     if isDownloaded {
                         Label("已下载", systemImage: "checkmark.circle.fill")
                             .font(.caption.weight(.semibold))
@@ -2101,10 +2194,10 @@ struct XDownloaderMacApp: App {
                     Button {
                         presentYouTubeMemberScanPanel()
                     } label: {
-                        Label("扫描会员视频", systemImage: "person.crop.rectangle.stack")
+                        Label("扫描视频列表", systemImage: "person.crop.rectangle.stack")
                             .labelStyle(.iconOnly)
                     }
-                    .accessibilityLabel("扫描会员视频")
+                    .accessibilityLabel("扫描视频列表")
                     .disabled(store.backendHealthStatus == .unhealthy)
 
                     Button {

@@ -654,6 +654,23 @@ func makeStore(apiBaseURL: URL = URL(string: "http://127.0.0.1:18767")!, bootstr
                 existingFileName: nil,
                 existingLocalPath: nil,
                 canReuseExisting: false
+            ),
+            YouTubeChannelMemberVideo(
+                videoID: "public-1",
+                url: "https://www.youtube.com/watch?v=public-1",
+                title: "普通视频",
+                thumbnailURL: nil,
+                durationSeconds: nil,
+                uploadDate: nil,
+                availability: "public",
+                channel: nil,
+                uploaderID: nil,
+                activeJobID: nil,
+                completedJobID: nil,
+                existingArtifactID: nil,
+                existingFileName: nil,
+                existingLocalPath: nil,
+                canReuseExisting: false
             )
         ]
     )
@@ -668,7 +685,8 @@ func makeStore(apiBaseURL: URL = URL(string: "http://127.0.0.1:18767")!, bootstr
 
     await MainActor.run {
         #expect(store.youtubeChannelScanResult?.scannedCount == 25)
-        #expect(store.youtubeChannelScanResult?.items.map(\.videoID) == ["video-1", "video-2"])
+        #expect(store.youtubeChannelScanResult?.memberOnlyCount == 2)
+        #expect(store.youtubeChannelScanResult?.items.map(\.videoID) == ["video-1", "video-2", "public-1"])
         #expect(store.youtubeChannelScanNextStartIndex == 26)
         #expect(store.youtubeChannelScanReachedEnd)
     }
