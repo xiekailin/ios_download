@@ -17,6 +17,8 @@ public final class JobStore {
     public var errorMessage: String?
     public private(set) var youtubeChannelScanErrorMessage: String?
     public private(set) var youtubeChannelScanResult: YouTubeChannelMemberVideosScanResult?
+    public private(set) var youtubeChannelScanNextStartIndex = 1
+    public private(set) var youtubeChannelScanReachedEnd = false
     public private(set) var backendHealthStatus: BackendHealthStatus = .unknown
     public private(set) var youtubeCookieStatus: YouTubeCookieStatus?
     public var isPolling = false
@@ -85,6 +87,16 @@ public final class JobStore {
 
     public func setYouTubeChannelScanResult(_ result: YouTubeChannelMemberVideosScanResult?) {
         youtubeChannelScanResult = result
+    }
+
+    public func applyYouTubeChannelScanResult(_ result: YouTubeChannelMemberVideosScanResult, startIndex: Int, maxItems: Int, append: Bool) {
+        if append, let current = youtubeChannelScanResult, current.normalizedURL == result.normalizedURL {
+            youtubeChannelScanResult = current.merged(with: result)
+        } else {
+            youtubeChannelScanResult = result
+        }
+        youtubeChannelScanNextStartIndex = startIndex + result.scannedCount
+        youtubeChannelScanReachedEnd = result.scannedCount < maxItems
     }
 
     public func setYouTubeChannelScanError(_ message: String?) {

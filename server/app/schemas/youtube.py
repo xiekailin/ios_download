@@ -15,7 +15,7 @@ class YouTubeCookieStatusResponse(APIModel):
 
 class YouTubeChannelMemberVideosScanRequest(APIModel):
     url: str = Field(min_length=1, max_length=1000)
-    max_items: int = Field(default=200, ge=1, le=500)
+    max_items: int = Field(default=20, ge=1, le=200)
     start_index: int = Field(default=1, ge=1)
 
     @field_validator("url")

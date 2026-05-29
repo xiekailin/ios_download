@@ -24,7 +24,7 @@ public protocol ClientAPI: Sendable {
     func youtubeCookieStatus(token: String) async throws -> YouTubeCookieStatus
     func uploadYouTubeCookies(fileURL: URL, token: String) async throws -> YouTubeCookieStatus
     func deleteYouTubeCookies(token: String) async throws -> YouTubeCookieStatus
-    func scanYouTubeChannelMemberVideos(url: String, maxItems: Int, token: String) async throws -> YouTubeChannelMemberVideosScanResult
+    func scanYouTubeChannelMemberVideos(url: String, maxItems: Int, startIndex: Int, token: String) async throws -> YouTubeChannelMemberVideosScanResult
     func cancelJob(id: String, token: String) async throws -> Job
     func retryJob(id: String, token: String) async throws -> Job
     func pauseJob(id: String, token: String) async throws -> Job
@@ -350,7 +350,20 @@ public final class AppController {
         }
     }
 
-    public func scanYouTubeChannelMemberVideos(store: JobStore, maxItems: Int = 200) async -> YouTubeChannelMemberVideosScanResult? {
+    public func scanYouTubeChannelMemberVideos(store: JobStore, maxItems: Int = 20) async -> YouTubeChannelMemberVideosScanResult? {
+        await scanYouTubeChannelMemberVideos(store: store, maxItems: maxItems, startIndex: 1, append: false)
+    }
+
+    public func scanNextYouTubeChannelMemberVideos(store: JobStore, maxItems: Int = 20) async -> YouTubeChannelMemberVideosScanResult? {
+        await scanYouTubeChannelMemberVideos(store: store, maxItems: maxItems, startIndex: store.youtubeChannelScanNextStartIndex, append: true)
+    }
+
+    private func scanYouTubeChannelMemberVideos(
+        store: JobStore,
+        maxItems: Int,
+        startIndex: Int,
+        append: Bool
+    ) async -> YouTubeChannelMemberVideosScanResult? {
         guard !store.isYouTubeChannelScanning else {
             return nil
         }
@@ -373,8 +386,8 @@ public final class AppController {
                 store.setYouTubeChannelScanError("设备初始化失败，请重试。")
                 return nil
             }
-            let result = try await apiClient.scanYouTubeChannelMemberVideos(url: rawURL, maxItems: maxItems, token: token)
-            store.setYouTubeChannelScanResult(result)
+            let result = try await apiClient.scanYouTubeChannelMemberVideos(url: rawURL, maxItems: maxItems, startIndex: startIndex, token: token)
+            store.applyYouTubeChannelScanResult(result, startIndex: startIndex, maxItems: maxItems, append: append)
             store.setYouTubeChannelScanError(nil)
             return result
         } catch {

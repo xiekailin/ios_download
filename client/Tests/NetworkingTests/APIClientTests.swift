@@ -321,10 +321,11 @@ struct APIClientTests {
         let body = requestBodyString(request)
         #expect(body.contains("\"url\":\"https:\\/\\/www.youtube.com\\/@NDWTB\\/videos\""))
         #expect(body.contains("\"max_items\":50"))
+        #expect(body.contains("\"start_index\":21"))
         return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, response)
     }
 
-    let result = try await apiClient.scanYouTubeChannelMemberVideos(url: "https://www.youtube.com/@NDWTB/videos", maxItems: 50, token: "token-1")
+    let result = try await apiClient.scanYouTubeChannelMemberVideos(url: "https://www.youtube.com/@NDWTB/videos", maxItems: 50, startIndex: 21, token: "token-1")
 
     #expect(result.channelTitle == "脑洞乌托邦")
     #expect(result.scannedCount == 2)

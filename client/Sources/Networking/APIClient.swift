@@ -111,10 +111,10 @@ public struct APIClient: Sendable, ClientAPI {
         return response.data.toDomain()
     }
 
-    public func scanYouTubeChannelMemberVideos(url: String, maxItems: Int, token: String) async throws -> YouTubeChannelMemberVideosScanResult {
+    public func scanYouTubeChannelMemberVideos(url: String, maxItems: Int, startIndex: Int, token: String) async throws -> YouTubeChannelMemberVideosScanResult {
         let endpoint = baseURL.appending(path: "/api/v1/youtube/channel/member-videos/scan")
-        let payload = YouTubeChannelMemberVideosScanRequest(url: url, maxItems: maxItems)
-        let response: DataEnvelope<YouTubeChannelMemberVideosScanDTO> = try await send(endpoint: endpoint, method: "POST", body: payload, bearerToken: token)
+        let payload = YouTubeChannelMemberVideosScanRequest(url: url, maxItems: maxItems, startIndex: startIndex)
+        let response: DataEnvelope<YouTubeChannelMemberVideosScanDTO> = try await send(endpoint: endpoint, method: "POST", body: payload, bearerToken: token, timeoutInterval: 240)
         return response.data.toDomain()
     }
 
@@ -375,10 +375,13 @@ public struct APIClient: Sendable, ClientAPI {
         url.scheme == "https" || isLoopbackHost(url.host(percentEncoded: false))
     }
 
-    private func send<Response: Decodable, Body: Encodable>(endpoint: URL, method: String, body: Body? = nil, bearerToken: String? = nil) async throws -> Response {
+    private func send<Response: Decodable, Body: Encodable>(endpoint: URL, method: String, body: Body? = nil, bearerToken: String? = nil, timeoutInterval: TimeInterval? = nil) async throws -> Response {
         try validateAuthenticatedTransport(endpoint: endpoint, bearerToken: bearerToken)
         var request = URLRequest(url: endpoint)
         request.httpMethod = method
+        if let timeoutInterval {
+            request.timeoutInterval = timeoutInterval
+        }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         addLocalSecretHeader(to: &request)
         if let bearerToken {
@@ -577,10 +580,12 @@ private struct CreateJobRequest: Encodable {
 private struct YouTubeChannelMemberVideosScanRequest: Encodable {
     let url: String
     let maxItems: Int
+    let startIndex: Int
 
     private enum CodingKeys: String, CodingKey {
         case url
         case maxItems = "max_items"
+        case startIndex = "start_index"
     }
 }
 

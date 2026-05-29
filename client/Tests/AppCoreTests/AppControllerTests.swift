@@ -125,6 +125,8 @@ actor MockAPIClient: ClientAPI {
     )
     var scannedYouTubeChannelURLs: [String] = []
     var youtubeChannelScanError: Error?
+    var scannedYouTubeChannelMaxItems: [Int] = []
+    var scannedYouTubeChannelStartIndexes: [Int] = []
     var jobLogsResult = JobLogsResult(jobID: "job-1", items: [])
     var requestedLogJobIDs: [String] = []
     var uploadedYouTubeCookieFileURLs: [URL] = []
@@ -199,8 +201,10 @@ actor MockAPIClient: ClientAPI {
         return YouTubeCookieStatus(isConfigured: false, fileSize: nil, updatedAt: nil)
     }
 
-    func scanYouTubeChannelMemberVideos(url: String, maxItems: Int, token: String) async throws -> YouTubeChannelMemberVideosScanResult {
+    func scanYouTubeChannelMemberVideos(url: String, maxItems: Int, startIndex: Int, token: String) async throws -> YouTubeChannelMemberVideosScanResult {
         scannedYouTubeChannelURLs.append(url)
+        scannedYouTubeChannelMaxItems.append(maxItems)
+        scannedYouTubeChannelStartIndexes.append(startIndex)
         if let youtubeChannelScanError {
             throw youtubeChannelScanError
         }
@@ -590,6 +594,85 @@ func makeStore(apiBaseURL: URL = URL(string: "http://127.0.0.1:18767")!, bootstr
     }
     #expect(await apiClient.registerCalls == 1)
     #expect(await apiClient.scannedYouTubeChannelURLs == ["https://www.youtube.com/@NDWTB/videos"])
+    #expect(await apiClient.scannedYouTubeChannelMaxItems == [20])
+    #expect(await apiClient.scannedYouTubeChannelStartIndexes == [1])
+}
+
+@Test func appControllerScansYouTubeChannelMemberVideosByPages() async throws {
+    let registration = DeviceRegistration(deviceID: "device-1", accessToken: "token-1")
+    let apiClient = MockAPIClient(registration: registration, jobs: [makeJob()])
+    let controller = await makeController(apiClient: apiClient)
+    let store = await makeStore()
+    let first = YouTubeChannelMemberVideosScanResult(
+        sourceURL: "https://www.youtube.com/@NDWTB/videos",
+        normalizedURL: "https://www.youtube.com/@NDWTB/videos",
+        channelID: "channel-1",
+        channelTitle: "脑洞乌托邦",
+        scannedCount: 20,
+        memberOnlyCount: 1,
+        items: [
+            YouTubeChannelMemberVideo(
+                videoID: "video-1",
+                url: "https://www.youtube.com/watch?v=video-1",
+                title: "第一批",
+                thumbnailURL: nil,
+                durationSeconds: nil,
+                uploadDate: nil,
+                availability: "subscriber_only",
+                channel: nil,
+                uploaderID: nil,
+                activeJobID: nil,
+                completedJobID: nil,
+                existingArtifactID: nil,
+                existingFileName: nil,
+                existingLocalPath: nil,
+                canReuseExisting: false
+            )
+        ]
+    )
+    let second = YouTubeChannelMemberVideosScanResult(
+        sourceURL: "https://www.youtube.com/@NDWTB/videos",
+        normalizedURL: "https://www.youtube.com/@NDWTB/videos",
+        channelID: "channel-1",
+        channelTitle: "脑洞乌托邦",
+        scannedCount: 5,
+        memberOnlyCount: 1,
+        items: [
+            YouTubeChannelMemberVideo(
+                videoID: "video-2",
+                url: "https://www.youtube.com/watch?v=video-2",
+                title: "第二批",
+                thumbnailURL: nil,
+                durationSeconds: nil,
+                uploadDate: nil,
+                availability: "subscriber_only",
+                channel: nil,
+                uploaderID: nil,
+                activeJobID: nil,
+                completedJobID: nil,
+                existingArtifactID: nil,
+                existingFileName: nil,
+                existingLocalPath: nil,
+                canReuseExisting: false
+            )
+        ]
+    )
+
+    await MainActor.run {
+        store.youtubeChannelDraftURL = "https://www.youtube.com/@NDWTB/videos"
+    }
+    await apiClient.setYouTubeChannelScanResult(first)
+    _ = await controller.scanYouTubeChannelMemberVideos(store: store)
+    await apiClient.setYouTubeChannelScanResult(second)
+    _ = await controller.scanNextYouTubeChannelMemberVideos(store: store)
+
+    await MainActor.run {
+        #expect(store.youtubeChannelScanResult?.scannedCount == 25)
+        #expect(store.youtubeChannelScanResult?.items.map(\.videoID) == ["video-1", "video-2"])
+        #expect(store.youtubeChannelScanNextStartIndex == 26)
+        #expect(store.youtubeChannelScanReachedEnd)
+    }
+    #expect(await apiClient.scannedYouTubeChannelStartIndexes == [1, 21])
 }
 
 @Test func appControllerRejectsInvalidYouTubeChannelScanURL() async throws {

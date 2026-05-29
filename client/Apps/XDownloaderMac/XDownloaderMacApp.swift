@@ -1277,6 +1277,12 @@ struct XDownloaderMacApp: App {
         }
     }
 
+    private func scanNextYouTubeChannelMemberVideos() {
+        Task {
+            _ = await controller.scanNextYouTubeChannelMemberVideos(store: store)
+        }
+    }
+
     private func submitYouTubeChannelMemberVideo(_ video: YouTubeChannelMemberVideo) {
         guard !submittingYouTubeChannelVideoIDs.contains(video.id) else { return }
         submittingYouTubeChannelVideoIDs.insert(video.id)
@@ -1647,7 +1653,7 @@ struct XDownloaderMacApp: App {
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.large)
                     Button(action: scanYouTubeChannelMemberVideos) {
-                        Label(store.isYouTubeChannelScanning ? "扫描中…" : "扫描会员视频", systemImage: "magnifyingglass")
+                        Label(store.isYouTubeChannelScanning ? "扫描中…" : "扫描首批", systemImage: "magnifyingglass")
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(store.isYouTubeChannelScanning || store.backendHealthStatus == .unhealthy)
@@ -1687,7 +1693,7 @@ struct XDownloaderMacApp: App {
         if store.isYouTubeChannelScanning {
             VStack(spacing: 12) {
                 ProgressView()
-                Text("正在读取频道视频，这一步会使用你的 YouTube 登录状态。")
+                    Text("正在读取频道视频，这一步会使用你的 YouTube 登录状态。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -1705,6 +1711,12 @@ struct XDownloaderMacApp: App {
                             .truncationMode(.middle)
                     }
                     Spacer()
+                    if !store.youtubeChannelScanReachedEnd {
+                        Button(action: scanNextYouTubeChannelMemberVideos) {
+                            Label("继续扫描下一批", systemImage: "chevron.down.circle")
+                        }
+                        .disabled(store.isYouTubeChannelScanning || store.backendHealthStatus == .unhealthy)
+                    }
                 }
 
                 ScrollView {

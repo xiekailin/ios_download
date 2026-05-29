@@ -327,6 +327,20 @@ public struct YouTubeChannelMemberVideosScanResult: Codable, Sendable, Equatable
         self.memberOnlyCount = memberOnlyCount
         self.items = items
     }
+
+    public func merged(with next: YouTubeChannelMemberVideosScanResult) -> YouTubeChannelMemberVideosScanResult {
+        var seen = Set(items.map(\.videoID))
+        let mergedItems = items + next.items.filter { seen.insert($0.videoID).inserted }
+        return YouTubeChannelMemberVideosScanResult(
+            sourceURL: sourceURL,
+            normalizedURL: normalizedURL,
+            channelID: channelID ?? next.channelID,
+            channelTitle: channelTitle ?? next.channelTitle,
+            scannedCount: scannedCount + next.scannedCount,
+            memberOnlyCount: mergedItems.count,
+            items: mergedItems
+        )
+    }
 }
 
 public struct DeleteHistoryResult: Codable, Sendable, Equatable {
