@@ -688,7 +688,7 @@ func makeStore(apiBaseURL: URL = URL(string: "http://127.0.0.1:18767")!, bootstr
 
     await MainActor.run {
         #expect(result == nil)
-        #expect(store.youtubeChannelScanErrorMessage == "请输入 YouTube 频道主页链接。")
+        #expect(store.youtubeChannelScanErrorMessage == "请输入 YouTube 频道主页或播放列表链接。")
     }
     #expect(await apiClient.scannedYouTubeChannelURLs.isEmpty)
 }

@@ -369,11 +369,11 @@ public final class AppController {
         }
         let rawURL = store.youtubeChannelDraftURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawURL.isEmpty else {
-            store.setYouTubeChannelScanError("请输入 YouTube 频道主页链接。")
+            store.setYouTubeChannelScanError("请输入 YouTube 频道主页或播放列表链接。")
             return nil
         }
         guard Self.isValidYouTubeChannelURL(rawURL) else {
-            store.setYouTubeChannelScanError("请输入 YouTube 频道主页链接。")
+            store.setYouTubeChannelScanError("请输入 YouTube 频道主页或播放列表链接。")
             return nil
         }
         store.setYouTubeChannelScanning(true)
@@ -941,6 +941,9 @@ public final class AppController {
         }
         guard ["youtube.com", "www.youtube.com", "m.youtube.com"].contains(host) else {
             return false
+        }
+        if components.path == "/playlist" || components.path == "/playlist/" {
+            return !(components.queryItems?.first(where: { $0.name == "list" })?.value?.isEmpty ?? true)
         }
         let parts = components.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         guard let first = parts.first else {

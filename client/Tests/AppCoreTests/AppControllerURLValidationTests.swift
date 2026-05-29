@@ -98,8 +98,10 @@ import Testing
     #expect(AppController.isValidYouTubeChannelURL("https://www.youtube.com/channel/UCUXYZ12345678901/videos"))
     #expect(AppController.isValidYouTubeChannelURL("https://www.youtube.com/c/demo/videos"))
     #expect(AppController.isValidYouTubeChannelURL("https://www.youtube.com/user/demo/videos"))
+    #expect(AppController.isValidYouTubeChannelURL("https://www.youtube.com/playlist?list=PL92jZA0e50yaGRfDwFOiV1YCbYqvsu6e4"))
     #expect(!AppController.isValidYouTubeChannelURL("https://www.youtube.com/watch?v=TkORs79p-es"))
-    #expect(!AppController.isValidYouTubeChannelURL("https://www.youtube.com/playlist?list=abc"))
+    #expect(!AppController.isValidYouTubeChannelURL("https://www.youtube.com/playlist"))
+    #expect(!AppController.isValidYouTubeChannelURL("https://www.youtube.com/playlist?list="))
     #expect(!AppController.isValidYouTubeChannelURL("https://example.com/@NDWTB/videos"))
     #expect(!AppController.isValidYouTubeChannelURL("https://user:pass@www.youtube.com/@NDWTB/videos"))
 }

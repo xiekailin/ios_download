@@ -150,6 +150,7 @@ def _is_youtube_url(source_url: str, *, allow_channel: bool = False) -> bool:
                 or path.startswith("/channel/")
                 or path.startswith("/c/")
                 or path.startswith("/user/")
+                or (path == "/playlist" and bool(dict(parse_qsl(parsed.query, keep_blank_values=True)).get("list")))
             )
     return host == "youtu.be" and bool(parsed.path.strip("/")) and "/" not in parsed.path.strip("/")
 

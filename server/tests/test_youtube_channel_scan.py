@@ -225,6 +225,32 @@ class YouTubeChannelScanTests(unittest.TestCase):
         command = run_mock.call_args.args[0]
         self.assertEqual(command[-1], "https://www.youtube.com/channel/UC12345678901/videos")
 
+    def test_scan_member_videos_accepts_playlist_url(self) -> None:
+        self.container.settings.youtube_cookies_from_browser = "chrome"
+        with patch(
+            "app.services.youtube_channel_scan.subprocess.run",
+            return_value=subprocess.CompletedProcess(args=["yt-dlp"], returncode=0, stdout="", stderr=""),
+        ) as run_mock:
+            response = self.client.post(
+                "/api/v1/youtube/channel/member-videos/scan",
+                headers=self.auth_headers(),
+                json={
+                    "url": "https://www.youtube.com/playlist?list=PL92jZA0e50yaGRfDwFOiV1YCbYqvsu6e4&si=ignored",
+                    "max_items": 30,
+                    "start_index": 21,
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()["data"]["normalized_url"],
+            "https://www.youtube.com/playlist?list=PL92jZA0e50yaGRfDwFOiV1YCbYqvsu6e4",
+        )
+        command = run_mock.call_args.args[0]
+        self.assertEqual(command[command.index("--playlist-items") + 1], "21:50")
+        self.assertEqual(command[-1], "https://www.youtube.com/playlist?list=PL92jZA0e50yaGRfDwFOiV1YCbYqvsu6e4")
+        self.assertIn("--cookies-from-browser", command)
+
     def test_scan_member_videos_maps_ytdlp_error_without_leaking_cookie(self) -> None:
         with patch(
             "app.services.youtube_channel_scan.subprocess.run",

@@ -5,7 +5,7 @@ import json
 import re
 import subprocess
 from typing import Any, Callable
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from app.core.config import Settings
 from app.core.errors import ProviderAppError, ProviderUnavailableError, ValidationAppError
@@ -16,6 +16,7 @@ from app.services.url_tools import normalize_source_url
 
 _MEMBER_ONLY_AVAILABILITY = frozenset({"subscriber_only"})
 _YOUTUBE_CHANNEL_PREFIXES = ("/@", "/channel/", "/c/", "/user/")
+_YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com"}
 _SECRET_TEXT_RE = re.compile(r"(?i)(authorization|cookie|token|secret|sid)=?\s*[:=]\s*[^\s&]+")
 
 
@@ -134,7 +135,7 @@ class YouTubeChannelScanService:
         except FileNotFoundError as exc:
             raise ProviderUnavailableError("yt-dlp binary not found") from exc
         except subprocess.TimeoutExpired as exc:
-            raise ProviderAppError("yt-dlp timed out", "扫描频道超时，请稍后重试。") from exc
+            raise ProviderAppError("yt-dlp timed out", "扫描超时，请稍后重试。") from exc
 
     def _member_video_from_payload(
         self,
@@ -180,7 +181,7 @@ class YouTubeChannelScanService:
 def normalize_youtube_channel_url(raw_url: str) -> str:
     parsed = urlparse(raw_url.strip())
     if parsed.scheme not in {"http", "https"}:
-        raise ValidationAppError("invalid YouTube channel URL", "请输入 YouTube 频道主页链接。")
+        raise ValidationAppError("invalid YouTube member scan URL", "请输入 YouTube 频道主页或播放列表链接。")
     if parsed.username or parsed.password:
         raise ValidationAppError("unsupported URL credentials", "链接格式不正确。")
     try:
@@ -190,17 +191,31 @@ def normalize_youtube_channel_url(raw_url: str) -> str:
     if port not in {None, 80, 443}:
         raise ValidationAppError("unsupported URL port", "链接格式不正确。")
     host = (parsed.hostname or "").lower()
-    if host not in {"youtube.com", "www.youtube.com", "m.youtube.com"}:
-        raise ValidationAppError("unsupported YouTube channel host", "请输入 YouTube 频道主页链接。")
+    if host not in _YOUTUBE_HOSTS:
+        raise ValidationAppError("unsupported YouTube member scan host", "请输入 YouTube 频道主页或播放列表链接。")
 
     path = parsed.path.rstrip("/")
+    if path == "/playlist":
+        list_id = dict(parse_qsl(parsed.query, keep_blank_values=True)).get("list", "").strip()
+        if not list_id:
+            raise ValidationAppError("unsupported YouTube playlist URL", "请输入有效的 YouTube 播放列表链接。")
+        return urlunparse(
+            parsed._replace(
+                scheme="https",
+                netloc="www.youtube.com",
+                path="/playlist",
+                params="",
+                query=urlencode({"list": list_id}),
+                fragment="",
+            )
+        )
     if not any(path.startswith(prefix) for prefix in _YOUTUBE_CHANNEL_PREFIXES):
-        raise ValidationAppError("unsupported YouTube channel URL", "请输入 YouTube 频道主页链接。")
+        raise ValidationAppError("unsupported YouTube member scan URL", "请输入 YouTube 频道主页或播放列表链接。")
     parts = [part for part in path.split("/") if part]
     if not parts:
-        raise ValidationAppError("unsupported YouTube channel URL", "请输入 YouTube 频道主页链接。")
+        raise ValidationAppError("unsupported YouTube member scan URL", "请输入 YouTube 频道主页或播放列表链接。")
     if any("\\" in part for part in parts):
-        raise ValidationAppError("unsupported YouTube channel URL", "请输入 YouTube 频道主页链接。")
+        raise ValidationAppError("unsupported YouTube member scan URL", "请输入 YouTube 频道主页或播放列表链接。")
     first = parts[0]
     if first.startswith("@"):
         if len(parts) not in {1, 2} or (len(parts) == 2 and parts[1] != "videos"):
@@ -209,7 +224,7 @@ def normalize_youtube_channel_url(raw_url: str) -> str:
         if len(parts) not in {2, 3} or (len(parts) == 3 and parts[2] != "videos"):
             raise ValidationAppError("unsupported YouTube channel URL", "请输入频道的视频主页链接。")
     else:
-        raise ValidationAppError("unsupported YouTube channel URL", "请输入 YouTube 频道主页链接。")
+        raise ValidationAppError("unsupported YouTube member scan URL", "请输入 YouTube 频道主页或播放列表链接。")
     normalized_path = "/" + "/".join(parts)
     if normalized_path.rstrip("/").split("/")[-1] != "videos":
         normalized_path += "/videos"
