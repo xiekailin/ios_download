@@ -30,6 +30,7 @@ server/   FastAPI 服务端
 - Python 3.12+
 - `yt-dlp`
 - `ffmpeg`
+- Playwright Chromium（央视/共产党员网高清捕获使用）
 
 建议先确认以下命令可用：
 
@@ -37,6 +38,7 @@ server/   FastAPI 服务端
 python3 --version
 yt-dlp --version
 ffmpeg -version
+python3 -m playwright install chromium
 ```
 
 ### 客户端
@@ -53,6 +55,7 @@ ffmpeg -version
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
+python -m playwright install chromium
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -98,6 +101,10 @@ EPUB 转 PDF 不会上传文件。macOS 客户端支持批量选择 EPUB，默�
 - `XDL_YOUTUBE_COOKIES_FROM_BROWSER`
 - `XDL_YOUTUBE_JS_RUNTIME`
 - `XDL_YOUTUBE_REMOTE_COMPONENTS`
+- `XDL_WECHAT_CHANNELS_COOKIES_FILE`
+- `XDL_WECHAT_CHANNELS_COOKIES_MAX_BYTES`
+- `XDL_WECHAT_ARTICLES_SESSION_FILE`
+- `XDL_WECHAT_ARTICLES_PAGE_INTERVAL_SECONDS`
 - `XDL_PROVIDER_TIMEOUT`
 - `XDL_DOWNLOAD_MAX_BYTES`
 - `XDL_WORKER_ENABLED`
@@ -140,5 +147,9 @@ export XDL_BOOTSTRAP_CODE="change-me"
 ## 注意事项
 
 - 项目依赖 `yt-dlp` 和 `ffmpeg`，缺失时下载流程无法正常工作。
+- 微信公众号、求是页面使用专用高清直链解析；央视和共产党员网页面使用官方播放器数据捕获，需要 Playwright Chromium。
+- 微信视频号支持 `https://weixin.qq.com/sph/...` 公开分享链接。首次使用时，macOS 客户端会打开独立的 Chromium 窗口登录腾讯元宝；登录完成后回到客户端保存，会话只以权限 `0600` 的 Netscape Cookie 文件存放在后端数据目录。
+- 视频号分享链接方案不安装根证书、不修改系统代理；但依赖腾讯的非公开网页接口，接口更新或会话过期时需重新登录或更新解析适配。
+- macOS 版提供“公众号文章归档”：用公众号运营者微信扫码登录后台后，可搜索公众号；历史列表按页读取，每完成一页就立即展示并保存标题，正文只在导出时按需下载。支持导出 HTML、Markdown、Word、PDF、CSV、JSON 压缩包。登录会话和文章库仅保存在本机，不安装证书、不修改系统代理；后台接口触发风控或调整时，会保留当前页进度并提示稍后继续。
 - 默认配置面向本地开发；如果客户端与服务端不在同一台机器，需要显式改服务端监听地址和客户端 API 地址。
 - 不建议把真实数据库、下载文件、cookies 或本地会话目录提交到 GitHub。

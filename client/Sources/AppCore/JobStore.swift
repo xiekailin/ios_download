@@ -22,6 +22,7 @@ public final class JobStore {
     public private(set) var youtubeChannelScanReachedEnd = false
     public private(set) var backendHealthStatus: BackendHealthStatus = .unknown
     public private(set) var youtubeCookieStatus: YouTubeCookieStatus?
+    public private(set) var wechatChannelsCookieStatus: WechatChannelsCookieStatus?
     public var isPolling = false
     var lastAppliedClipboardText: String?
 
@@ -114,6 +115,10 @@ public final class JobStore {
 
     public func setYouTubeCookieStatus(_ status: YouTubeCookieStatus?) {
         youtubeCookieStatus = status
+    }
+
+    public func setWechatChannelsCookieStatus(_ status: WechatChannelsCookieStatus?) {
+        wechatChannelsCookieStatus = status
     }
 
     public func clearDraftURL() {

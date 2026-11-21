@@ -72,6 +72,17 @@ public enum ClipboardURLExtractor {
                 let statusID = components.path[statusRange.upperBound...].split(separator: "/", maxSplits: 1).first
                 return statusID.map { "x:\($0)" }
             }
+        case "weixin.qq.com":
+            if components.path.hasPrefix("/sph/") {
+                let shareID = components.path.replacingOccurrences(of: "/sph/", with: "").split(separator: "/", maxSplits: 1).first
+                return shareID.map { "wechat-channels:\($0)" }
+            }
+        case "channels.weixin.qq.com":
+            if components.path == "/finder-preview/pages/sph",
+               let shareID = components.queryItems?.first(where: { $0.name == "id" })?.value,
+               !shareID.isEmpty {
+                return "wechat-channels:\(shareID)"
+            }
         default:
             break
         }

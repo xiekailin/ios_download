@@ -227,6 +227,94 @@ public struct YouTubeCookieStatus: Codable, Sendable, Equatable {
     }
 }
 
+public struct WechatChannelsCookieStatus: Codable, Sendable, Equatable {
+    public let isConfigured: Bool
+    public let fileSize: Int?
+    public let updatedAt: Date?
+
+    public init(isConfigured: Bool, fileSize: Int? = nil, updatedAt: Date? = nil) {
+        self.isConfigured = isConfigured
+        self.fileSize = fileSize
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct WechatChannelsBrowserLoginStatus: Codable, Sendable, Equatable {
+    public let isOpen: Bool
+
+    public init(isOpen: Bool) {
+        self.isOpen = isOpen
+    }
+}
+
+public struct WechatArticlesLoginStatus: Codable, Sendable, Equatable {
+    public let isOpen: Bool
+    public let isConfigured: Bool
+
+    public init(isOpen: Bool, isConfigured: Bool) {
+        self.isOpen = isOpen
+        self.isConfigured = isConfigured
+    }
+}
+
+public struct WechatArticleAccount: Codable, Identifiable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let avatarURL: String?
+    public let description: String?
+    public let articleCount: Int
+
+    public init(id: String, name: String, avatarURL: String?, description: String?, articleCount: Int = 0) {
+        self.id = id
+        self.name = name
+        self.avatarURL = avatarURL
+        self.description = description
+        self.articleCount = articleCount
+    }
+}
+
+public struct WechatArticle: Codable, Identifiable, Sendable, Equatable {
+    public let id: String
+    public let accountID: String
+    public let accountName: String
+    public let title: String
+    public let url: String
+    public let coverURL: String?
+    public let publishedAt: Int?
+    public let hasContent: Bool
+
+    public init(id: String, accountID: String, accountName: String, title: String, url: String, coverURL: String?, publishedAt: Int?, hasContent: Bool) {
+        self.id = id
+        self.accountID = accountID
+        self.accountName = accountName
+        self.title = title
+        self.url = url
+        self.coverURL = coverURL
+        self.publishedAt = publishedAt
+        self.hasContent = hasContent
+    }
+}
+
+public struct WechatArticleCollectResult: Codable, Sendable, Equatable {
+    public let accountID: String
+    public let accountName: String
+    public let scannedPages: Int
+    public let discoveredCount: Int
+    public let storedCount: Int
+    public let reachedEnd: Bool
+    public let source: String
+
+    public init(accountID: String, accountName: String, scannedPages: Int, discoveredCount: Int, storedCount: Int, reachedEnd: Bool, source: String = "official") {
+        self.accountID = accountID
+        self.accountName = accountName
+        self.scannedPages = scannedPages
+        self.discoveredCount = discoveredCount
+        self.storedCount = storedCount
+        self.reachedEnd = reachedEnd
+        self.source = source
+    }
+}
+
 public struct YouTubeChannelMemberVideo: Codable, Identifiable, Sendable, Equatable {
     public let videoID: String
     public let url: String
@@ -666,6 +754,7 @@ public struct Job: Codable, Identifiable, Sendable, Equatable {
             "confirm your age",
             "inappropriate for some users",
             "需要登录验证",
+            "no video could be found in this tweet",
         ]) {
             return FailureRecoveryAdvice(
                 title: "需要登录验证",
@@ -961,6 +1050,21 @@ public extension Job {
         if host.hasSuffix("tiktok.com") {
             return "TikTok"
         }
+        if host == "mp.weixin.qq.com" {
+            return "微信"
+        }
+        if host == "weixin.qq.com" || host == "channels.weixin.qq.com" {
+            return "微信视频号"
+        }
+        if host == "qstheory.cn" || host.hasSuffix(".qstheory.cn") {
+            return "求是网"
+        }
+        if host == "cctv.com" || host.hasSuffix(".cctv.com") {
+            return "央视网"
+        }
+        if host == "12371.cn" || host.hasSuffix(".12371.cn") {
+            return "共产党员网"
+        }
         return nil
     }
 
@@ -976,6 +1080,8 @@ public extension Job {
             "X"
         case "tiktok":
             "TikTok"
+        case "wechat-channels", "wechat_channels":
+            "微信视频号"
         default:
             nil
         }

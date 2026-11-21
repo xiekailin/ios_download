@@ -24,6 +24,23 @@ public protocol ClientAPI: Sendable {
     func youtubeCookieStatus(token: String) async throws -> YouTubeCookieStatus
     func uploadYouTubeCookies(fileURL: URL, token: String) async throws -> YouTubeCookieStatus
     func deleteYouTubeCookies(token: String) async throws -> YouTubeCookieStatus
+    func wechatChannelsCookieStatus(token: String) async throws -> WechatChannelsCookieStatus
+    func uploadWechatChannelsCookies(fileURL: URL, token: String) async throws -> WechatChannelsCookieStatus
+    func deleteWechatChannelsCookies(token: String) async throws -> WechatChannelsCookieStatus
+    func startWechatChannelsBrowserLogin(token: String) async throws -> WechatChannelsBrowserLoginStatus
+    func saveWechatChannelsBrowserLogin(token: String) async throws -> WechatChannelsCookieStatus
+    func cancelWechatChannelsBrowserLogin(token: String) async throws -> WechatChannelsBrowserLoginStatus
+    func wechatArticlesLoginStatus(token: String) async throws -> WechatArticlesLoginStatus
+    func startWechatArticlesLogin(token: String) async throws -> WechatArticlesLoginStatus
+    func saveWechatArticlesLogin(token: String) async throws -> WechatArticlesLoginStatus
+    func deleteWechatArticlesLogin(token: String) async throws -> WechatArticlesLoginStatus
+    func cancelWechatArticlesLogin(token: String) async throws -> WechatArticlesLoginStatus
+    func searchWechatArticleAccounts(query: String, token: String) async throws -> [WechatArticleAccount]
+    func listWechatArticleAccounts(token: String) async throws -> [WechatArticleAccount]
+    func collectWechatArticles(account: WechatArticleAccount, maxPages: Int, startPage: Int, token: String) async throws -> WechatArticleCollectResult
+    func collectWechatArticlePage(account: WechatArticleAccount, page: Int, token: String) async throws -> WechatArticleCollectResult
+    func listWechatArticles(accountID: String?, query: String, token: String) async throws -> [WechatArticle]
+    func exportWechatArticles(accountID: String?, articleIDs: [String], formats: [String], token: String) async throws -> DownloadedArtifact
     func scanYouTubeChannelMemberVideos(url: String, maxItems: Int, startIndex: Int, token: String) async throws -> YouTubeChannelMemberVideosScanResult
     func cancelJob(id: String, token: String) async throws -> Job
     func retryJob(id: String, token: String) async throws -> Job
@@ -53,6 +70,18 @@ public extension ClientAPI {
     ) async throws -> DownloadedArtifact {
         try await downloadArtifact(id: id, token: token)
     }
+
+    func wechatArticlesLoginStatus(token: String) async throws -> WechatArticlesLoginStatus { throw ValidationError("公众号文章归档不可用。") }
+    func startWechatArticlesLogin(token: String) async throws -> WechatArticlesLoginStatus { throw ValidationError("公众号文章归档不可用。") }
+    func saveWechatArticlesLogin(token: String) async throws -> WechatArticlesLoginStatus { throw ValidationError("公众号文章归档不可用。") }
+    func deleteWechatArticlesLogin(token: String) async throws -> WechatArticlesLoginStatus { throw ValidationError("公众号文章归档不可用。") }
+    func cancelWechatArticlesLogin(token: String) async throws -> WechatArticlesLoginStatus { throw ValidationError("公众号文章归档不可用。") }
+    func searchWechatArticleAccounts(query: String, token: String) async throws -> [WechatArticleAccount] { throw ValidationError("公众号文章归档不可用。") }
+    func listWechatArticleAccounts(token: String) async throws -> [WechatArticleAccount] { throw ValidationError("公众号文章归档不可用。") }
+    func collectWechatArticles(account: WechatArticleAccount, maxPages: Int, startPage: Int, token: String) async throws -> WechatArticleCollectResult { throw ValidationError("公众号文章归档不可用。") }
+    func collectWechatArticlePage(account: WechatArticleAccount, page: Int, token: String) async throws -> WechatArticleCollectResult { throw ValidationError("公众号文章归档不可用。") }
+    func listWechatArticles(accountID: String?, query: String, token: String) async throws -> [WechatArticle] { throw ValidationError("公众号文章归档不可用。") }
+    func exportWechatArticles(accountID: String?, articleIDs: [String], formats: [String], token: String) async throws -> DownloadedArtifact { throw ValidationError("公众号文章归档不可用。") }
 }
 
 public protocol RegistrationStore: Sendable {
@@ -176,7 +205,7 @@ public final class AppController {
             return nil
         }
         guard let url = Self.firstSupportedSourceURL(in: rawURL) else {
-            store.setError("请粘贴有效的 X、抖音、皮皮虾、小红书、Bilibili 或 YouTube 公开链接。")
+            store.setError("请粘贴受支持平台的公开视频链接。")
             return nil
         }
         store.setLoading(true)
@@ -208,7 +237,7 @@ public final class AppController {
             return nil
         }
         guard let url = Self.firstSupportedSourceURL(in: rawURL) else {
-            store.setError("请粘贴有效的 X、抖音、皮皮虾、小红书、Bilibili 或 YouTube 公开链接。")
+            store.setError("请粘贴受支持平台的公开视频链接。")
             return nil
         }
         store.setLoading(true)
@@ -248,7 +277,7 @@ public final class AppController {
             return nil
         }
         guard let url = Self.firstSupportedSourceURL(in: rawURL) else {
-            store.setError("请粘贴有效的 X、抖音、皮皮虾、小红书、Bilibili 或 YouTube 公开链接。")
+            store.setError("请粘贴受支持平台的公开视频链接。")
             return nil
         }
         store.setLoading(true)
@@ -348,6 +377,258 @@ public final class AppController {
             store.setError(error.localizedDescription)
             return nil
         }
+    }
+
+    public func refreshWechatChannelsCookieStatus(store: JobStore) async -> WechatChannelsCookieStatus? {
+        guard !store.isLoading else { return nil }
+        store.setLoading(true)
+        defer { store.setLoading(false) }
+        do {
+            if store.registration?.accessToken == nil {
+                try await ensureRegistration(store: store)
+            }
+            guard let token = store.registration?.accessToken else {
+                store.setError("设备初始化失败，请重试。")
+                return nil
+            }
+            let status = try await apiClient.wechatChannelsCookieStatus(token: token)
+            store.setWechatChannelsCookieStatus(status)
+            store.setError(nil)
+            return status
+        } catch {
+            store.setError(error.localizedDescription)
+            return nil
+        }
+    }
+
+    public func uploadWechatChannelsCookies(fileURL: URL, store: JobStore) async -> WechatChannelsCookieStatus? {
+        guard !store.isLoading else { return nil }
+        guard Self.isSecureCloudCookieBaseURL(store.settings.apiBaseURL) else {
+            store.setError("为保护登录 Cookie，云端上传必须使用 HTTPS。")
+            return nil
+        }
+        do {
+            try Self.validateCookieFile(fileURL)
+        } catch {
+            store.setError(error.localizedDescription)
+            return nil
+        }
+        store.setLoading(true)
+        defer { store.setLoading(false) }
+        do {
+            if store.registration?.accessToken == nil {
+                try await ensureRegistration(store: store)
+            }
+            guard let token = store.registration?.accessToken else {
+                store.setError("设备初始化失败，请重试。")
+                return nil
+            }
+            let status = try await apiClient.uploadWechatChannelsCookies(fileURL: fileURL, token: token)
+            store.setWechatChannelsCookieStatus(status)
+            store.setError(nil)
+            return status
+        } catch {
+            store.setError(error.localizedDescription)
+            return nil
+        }
+    }
+
+    public func deleteWechatChannelsCookies(store: JobStore) async -> WechatChannelsCookieStatus? {
+        guard !store.isLoading else { return nil }
+        store.setLoading(true)
+        defer { store.setLoading(false) }
+        do {
+            if store.registration?.accessToken == nil {
+                try await ensureRegistration(store: store)
+            }
+            guard let token = store.registration?.accessToken else {
+                store.setError("设备初始化失败，请重试。")
+                return nil
+            }
+            let status = try await apiClient.deleteWechatChannelsCookies(token: token)
+            store.setWechatChannelsCookieStatus(status)
+            store.setError(nil)
+            return status
+        } catch {
+            store.setError(error.localizedDescription)
+            return nil
+        }
+    }
+
+    public func startWechatChannelsBrowserLogin(store: JobStore) async -> WechatChannelsBrowserLoginStatus? {
+        guard !store.isLoading else { return nil }
+        guard Self.isLocalBackendURL(store.settings.apiBaseURL) else {
+            store.setError("视频号浏览器登录只支持本机 macOS 后端。")
+            return nil
+        }
+        store.setLoading(true)
+        defer { store.setLoading(false) }
+        do {
+            if store.registration?.accessToken == nil {
+                try await ensureRegistration(store: store)
+            }
+            guard let token = store.registration?.accessToken else {
+                store.setError("设备初始化失败，请重试。")
+                return nil
+            }
+            let status = try await apiClient.startWechatChannelsBrowserLogin(token: token)
+            store.setError(nil)
+            return status
+        } catch {
+            store.setError(error.localizedDescription)
+            return nil
+        }
+    }
+
+    public func saveWechatChannelsBrowserLogin(store: JobStore) async -> WechatChannelsCookieStatus? {
+        guard !store.isLoading else { return nil }
+        store.setLoading(true)
+        defer { store.setLoading(false) }
+        do {
+            if store.registration?.accessToken == nil {
+                try await ensureRegistration(store: store)
+            }
+            guard let token = store.registration?.accessToken else {
+                store.setError("设备初始化失败，请重试。")
+                return nil
+            }
+            let status = try await apiClient.saveWechatChannelsBrowserLogin(token: token)
+            store.setWechatChannelsCookieStatus(status)
+            store.setError(nil)
+            return status
+        } catch {
+            store.setError(error.localizedDescription)
+            return nil
+        }
+    }
+
+    public func cancelWechatChannelsBrowserLogin(store: JobStore) async -> WechatChannelsBrowserLoginStatus? {
+        guard !store.isLoading else { return nil }
+        store.setLoading(true)
+        defer { store.setLoading(false) }
+        do {
+            if store.registration?.accessToken == nil {
+                try await ensureRegistration(store: store)
+            }
+            guard let token = store.registration?.accessToken else {
+                store.setError("设备初始化失败，请重试。")
+                return nil
+            }
+            let status = try await apiClient.cancelWechatChannelsBrowserLogin(token: token)
+            store.setError(nil)
+            return status
+        } catch {
+            store.setError(error.localizedDescription)
+            return nil
+        }
+    }
+
+    private func wechatArticlesToken(store: JobStore) async throws -> String {
+        guard Self.isLocalBackendURL(store.settings.apiBaseURL) else {
+            throw ValidationError("公众号文章归档只支持本机 Mac 后端。")
+        }
+        if store.registration?.accessToken == nil {
+            try await ensureRegistration(store: store)
+        }
+        guard let token = store.registration?.accessToken else {
+            throw ValidationError("设备初始化失败，请重试。")
+        }
+        return token
+    }
+
+    public func wechatArticlesLoginStatus(store: JobStore) async -> WechatArticlesLoginStatus? {
+        do {
+            let result = try await apiClient.wechatArticlesLoginStatus(token: wechatArticlesToken(store: store))
+            store.setError(nil)
+            return result
+        } catch { store.setError(error.localizedDescription); return nil }
+    }
+
+    public func startWechatArticlesLogin(store: JobStore) async -> WechatArticlesLoginStatus? {
+        do {
+            let result = try await apiClient.startWechatArticlesLogin(token: wechatArticlesToken(store: store))
+            store.setError(nil)
+            return result
+        } catch { store.setError(error.localizedDescription); return nil }
+    }
+
+    public func saveWechatArticlesLogin(store: JobStore) async -> WechatArticlesLoginStatus? {
+        do {
+            let result = try await apiClient.saveWechatArticlesLogin(token: wechatArticlesToken(store: store))
+            store.setError(nil)
+            return result
+        } catch { store.setError(error.localizedDescription); return nil }
+    }
+
+    public func deleteWechatArticlesLogin(store: JobStore) async -> WechatArticlesLoginStatus? {
+        do {
+            let result = try await apiClient.deleteWechatArticlesLogin(token: wechatArticlesToken(store: store))
+            store.setError(nil)
+            return result
+        } catch { store.setError(error.localizedDescription); return nil }
+    }
+
+    public func cancelWechatArticlesLogin(store: JobStore) async -> WechatArticlesLoginStatus? {
+        do {
+            let result = try await apiClient.cancelWechatArticlesLogin(token: wechatArticlesToken(store: store))
+            store.setError(nil)
+            return result
+        } catch { store.setError(error.localizedDescription); return nil }
+    }
+
+    public func searchWechatArticleAccounts(query: String, store: JobStore) async -> [WechatArticleAccount]? {
+        do {
+            let result = try await apiClient.searchWechatArticleAccounts(query: query, token: wechatArticlesToken(store: store))
+            store.setError(nil)
+            return result
+        } catch { store.setError(error.localizedDescription); return nil }
+    }
+
+    public func listWechatArticleAccounts(store: JobStore) async -> [WechatArticleAccount]? {
+        do {
+            let result = try await apiClient.listWechatArticleAccounts(token: wechatArticlesToken(store: store))
+            store.setError(nil)
+            return result
+        } catch { store.setError(error.localizedDescription); return nil }
+    }
+
+    public func collectWechatArticles(account: WechatArticleAccount, maxPages: Int, startPage: Int, store: JobStore) async -> WechatArticleCollectResult? {
+        do {
+            let result = try await apiClient.collectWechatArticles(account: account, maxPages: maxPages, startPage: startPage, token: wechatArticlesToken(store: store))
+            store.setError(nil)
+            return result
+        } catch { store.setError(error.localizedDescription); return nil }
+    }
+
+    public func collectWechatArticlePage(account: WechatArticleAccount, page: Int, store: JobStore) async -> WechatArticleCollectResult? {
+        do {
+            let result = try await apiClient.collectWechatArticlePage(
+                account: account,
+                page: page,
+                token: wechatArticlesToken(store: store)
+            )
+            store.setError(nil)
+            return result
+        } catch {
+            store.setError(error.localizedDescription)
+            return nil
+        }
+    }
+
+    public func listWechatArticles(accountID: String?, query: String = "", store: JobStore) async -> [WechatArticle]? {
+        do {
+            let result = try await apiClient.listWechatArticles(accountID: accountID, query: query, token: wechatArticlesToken(store: store))
+            store.setError(nil)
+            return result
+        } catch { store.setError(error.localizedDescription); return nil }
+    }
+
+    public func exportWechatArticles(accountID: String?, articleIDs: [String], formats: [String], store: JobStore) async -> DownloadedArtifact? {
+        do {
+            let result = try await apiClient.exportWechatArticles(accountID: accountID, articleIDs: articleIDs, formats: formats, token: wechatArticlesToken(store: store))
+            store.setError(nil)
+            return result
+        } catch { store.setError(error.localizedDescription); return nil }
     }
 
     public func scanYouTubeChannelMemberVideos(store: JobStore, maxItems: Int = 20) async -> YouTubeChannelMemberVideosScanResult? {
@@ -840,11 +1121,22 @@ public final class AppController {
         return url.scheme == "https" || host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
     }
 
+    nonisolated public static func isLocalBackendURL(_ url: URL) -> Bool {
+        let host = url.host?.lowercased()
+        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+    }
+
     private nonisolated static func firstSupportedSourceURL(in value: String) -> String? {
         if Self.isValidSupportedSourceURL(value) {
             return value
         }
         return ClipboardURLExtractor.firstSupportedURL(in: value)
+    }
+
+    private nonisolated static func hasDouyinModalID(_ components: URLComponents) -> Bool {
+        let values = components.queryItems?.filter { $0.name == "modal_id" }.compactMap(\.value) ?? []
+        guard values.count == 1, let value = values.first else { return false }
+        return !value.isEmpty && value.allSatisfy { $0.isASCII && $0.isNumber }
     }
 
     private nonisolated static func matchesSingleValuePath(_ path: String, prefix: String) -> Bool {
@@ -891,7 +1183,8 @@ public final class AppController {
         case "x.com", "www.x.com", "twitter.com", "www.twitter.com":
             return path.contains("/status/")
         case "www.douyin.com":
-            return Self.matchesSingleValuePath(path, prefix: "/video/")
+            // 精选/推荐/搜索等页面以 ?modal_id=<视频ID> 弹窗播放，后端会改写为 /video/<ID>。
+            return Self.matchesSingleValuePath(path, prefix: "/video/") || Self.hasDouyinModalID(components)
         case "m.douyin.com", "www.iesdouyin.com":
             return Self.matchesSingleValuePath(path, prefix: "/share/video/")
         case "v.douyin.com":
@@ -918,6 +1211,22 @@ public final class AppController {
         case "youtu.be":
             let videoID = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             return !videoID.isEmpty && !videoID.contains("/")
+        case "mp.weixin.qq.com":
+            return Self.matchesSingleValuePath(path, prefix: "/s/")
+        case "weixin.qq.com":
+            return Self.matchesSingleValuePath(path, prefix: "/sph/")
+        case "channels.weixin.qq.com":
+            guard path == "/finder-preview/pages/sph" else { return false }
+            let shareIDs = components.queryItems?.filter { $0.name == "id" }.compactMap(\.value) ?? []
+            guard shareIDs.count == 1 else { return false }
+            let shareID = shareIDs[0]
+            return !shareID.isEmpty && !shareID.contains("/") && !shareID.contains("\\")
+        case let host where host == "qstheory.cn" || host.hasSuffix(".qstheory.cn"):
+            return path != "/" && !path.isEmpty
+        case let host where host == "cctv.com" || host.hasSuffix(".cctv.com"):
+            return path != "/" && !path.isEmpty
+        case let host where host == "12371.cn" || host.hasSuffix(".12371.cn"):
+            return path != "/" && !path.isEmpty
         default:
             return false
         }

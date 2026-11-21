@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from urllib.parse import urlparse
 from unittest.mock import patch
@@ -28,12 +29,14 @@ class YtDlpProviderTests(unittest.TestCase):
             "This video may be inappropriate for some users",
             "This video is available to this channel's members on level: 小烏鐵粉團",
             "Join this channel to get access to members-only content",
+            "[twitter] 2097447531609240056: No video could be found in this tweet",
         ]
         non_login_errors = [
             "requested format not available",
             "This video is private",
             "operation timed out",
             "merge failed",
+            "no video formats",
         ]
         for error_text in login_errors:
             with self.subTest(error_text=error_text):
@@ -45,6 +48,10 @@ class YtDlpProviderTests(unittest.TestCase):
     def test_ytdlp_user_message_maps_common_errors(self) -> None:
         cases = [
             ("[youtube] Sign in to confirm you're not a bot", "该平台需要登录验证。请在 Mac 端上传已登录平台的 Cookie 后重试。"),
+            (
+                "[twitter] 2097447531609240056: No video could be found in this tweet",
+                "该平台需要登录验证。请在 Mac 端上传已登录平台的 Cookie 后重试。",
+            ),
             ("HTTP Error 429: Too Many Requests", "平台正在限流，已自动降速重试；仍失败时请稍后再试。"),
             ("requested format not available", "当前视频格式不可用，请稍后重试。"),
             ("This video is private", "该视频不可访问，可能已被删除、设为私密或需要权限。"),
@@ -55,6 +62,19 @@ class YtDlpProviderTests(unittest.TestCase):
         for error_text, user_message in cases:
             with self.subTest(error_text=error_text):
                 self.assertEqual(ytdlp_user_message(error_text), user_message)
+
+    def test_ytdlp_user_message_reports_unreadable_browser_cookies(self) -> None:
+        errors = [
+            'could not find chrome cookies database in "/Users/demo/Library/Application Support/Google/Chrome"',
+            "ERROR: [Errno 1] Operation not permitted: '/Users/demo/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies'",
+            "Failed to decrypt cookies with chrome keyring",
+        ]
+        for error_text in errors:
+            for retried in (False, True):
+                with self.subTest(error_text=error_text, retried=retried):
+                    message = ytdlp_user_message(error_text, retried_with_cookie=retried)
+                    self.assertIn("未能读取浏览器的登录 Cookie", message)
+                    self.assertNotIn("已自动尝试使用已配置的登录 Cookie", message)
 
     def setUp(self) -> None:
         self.provider = YtDlpProvider(Settings(provider_timeout_seconds=5))
@@ -502,6 +522,111 @@ class YtDlpProviderTests(unittest.TestCase):
         args = settings.youtube_cookie_retry_args("https://www.youtube.com/watch?v=GEFehFHg_os")
 
         self.assertEqual(args, ["--cookies-from-browser", "chrome"])
+        self.assertEqual(
+            settings.youtube_cookie_retry_args("https://x.com/tinyquinn03/status/2097447531609240056"),
+            ["--cookies-from-browser", "chrome"],
+        )
+
+    def test_cookie_retry_for_x_skips_youtube_only_cookie_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cookie_path = Path(temp_dir) / "youtube-only.txt"
+            cookie_path.write_text(".youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\ttest\n")
+            settings = Settings(
+                provider_timeout_seconds=5,
+                youtube_cookies_file=cookie_path,
+                youtube_cookies_from_browser="chrome",
+                youtube_cookies_disabled=False,
+            )
+
+            self.assertEqual(
+                settings.youtube_cookie_retry_args("https://x.com/tinyquinn03/status/2097447531609240056"),
+                ["--cookies-from-browser", "chrome"],
+            )
+            self.assertEqual(
+                settings.youtube_cookie_retry_args("https://www.youtube.com/watch?v=GEFehFHg_os"),
+                ["--cookies", str(cookie_path)],
+            )
+
+    def test_cookie_retry_for_x_uses_uploaded_file_with_x_domains(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cookie_path = Path(temp_dir) / "x-cookies.txt"
+            cookie_path.write_text(".x.com\tTRUE\t/\tTRUE\t2147483647\tauth_token\ttest\n")
+            settings = Settings(
+                provider_timeout_seconds=5,
+                youtube_cookies_file=cookie_path,
+                youtube_cookies_from_browser="chrome",
+                youtube_cookies_disabled=False,
+            )
+
+            args = settings.youtube_cookie_retry_args("https://x.com/tinyquinn03/status/2097447531609240056")
+
+            self.assertEqual(args, ["--cookies", str(cookie_path)])
+
+    def test_extract_retries_x_missing_video_error_with_chrome_cookie(self) -> None:
+        settings = Settings(
+            provider_timeout_seconds=5,
+            youtube_cookies_file=Path("/tmp/missing-xdl-youtube-cookies.txt"),
+            youtube_cookies_from_browser="chrome",
+            youtube_cookies_disabled=False,
+            youtube_js_runtime="node",
+            youtube_remote_components="ejs:github",
+        )
+        provider = YtDlpProvider(settings)
+        payload = {
+            "title": "Is this a red flag?",
+            "webpage_url": "https://x.com/tinyquinn03/status/2097447531609240056",
+            "ext": "mp4",
+            "formats": [
+                {
+                    "format_id": "http-2176",
+                    "url": "https://video.twimg.com/amplify_video/2097447481676374016/vid/avc1/1440x2560/clip.mp4",
+                    "ext": "mp4",
+                    "vcodec": "avc1.640032",
+                }
+            ],
+        }
+
+        with patch(
+            "app.extractors.ytdlp_provider.subprocess.run",
+            side_effect=[
+                subprocess.CompletedProcess(
+                    args=["yt-dlp"],
+                    returncode=1,
+                    stdout="",
+                    stderr="ERROR: [twitter] 2097447531609240056: No video could be found in this tweet",
+                ),
+                subprocess.CompletedProcess(args=["yt-dlp"], returncode=0, stdout=json.dumps(payload), stderr=""),
+            ],
+        ) as run_mock:
+            extracted = provider.extract("https://x.com/tinyquinn03/status/2097447531609240056")
+
+        self.assertEqual(extracted.delivery_mode, DeliveryMode.DELEGATE_YTDLP)
+        self.assertEqual(run_mock.call_count, 2)
+        first_command = run_mock.call_args_list[0].args[0]
+        retry_command = run_mock.call_args_list[1].args[0]
+        self.assertNotIn("--cookies-from-browser", first_command)
+        self.assertIn("--cookies-from-browser", retry_command)
+        self.assertIn("chrome", retry_command)
+        self.assertNotIn("--js-runtimes", retry_command)
+        self.assertNotIn("--remote-components", retry_command)
+
+    def test_extract_maps_x_missing_video_without_cookie_source(self) -> None:
+        settings = Settings(provider_timeout_seconds=5, youtube_cookies_from_browser=None, youtube_cookies_disabled=True)
+        provider = YtDlpProvider(settings)
+        with patch(
+            "app.extractors.ytdlp_provider.subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                args=["yt-dlp"],
+                returncode=1,
+                stdout="",
+                stderr="ERROR: [twitter] 2097447531609240056: No video could be found in this tweet",
+            ),
+        ):
+            with self.assertRaises(ProviderAppError) as context:
+                provider.extract("https://x.com/tinyquinn03/status/2097447531609240056")
+
+        self.assertEqual(context.exception.message, "yt-dlp login verification required")
+        self.assertEqual(context.exception.user_message, "该平台需要登录验证。请在 Mac 端上传已登录平台的 Cookie 后重试。")
 
     def test_extract_does_not_use_cookie_before_login_error(self) -> None:
         settings = Settings(provider_timeout_seconds=5, youtube_cookies_from_browser="chrome", youtube_cookies_disabled=False)

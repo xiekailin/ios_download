@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from ipaddress import IPv4Address, IPv6Address, ip_address
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, ip_address, ip_network
 import re
 import socket
 from urllib.parse import ParseResult, parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
@@ -26,6 +26,7 @@ class ResolvedDownloadURL:
 @dataclass(frozen=True, slots=True)
 class SourcePlatformConfig:
     source_hosts: frozenset[str]
+    source_host_suffixes: frozenset[str]
     download_hosts: frozenset[str]
     download_host_suffixes: frozenset[str]
     path_matches: Callable[[str, str], bool]
@@ -89,6 +90,21 @@ def _matches_youtube_path(host: str, path: str) -> bool:
     return bool(short_id) and "/" not in short_id
 
 
+def _matches_non_root_path(_: str, path: str) -> bool:
+    return path not in {"", "/"}
+
+
+def _matches_wechat_path(_: str, path: str) -> bool:
+    return _matches_single_value_path(path, "/s/")
+
+
+def _matches_wechat_channels_path(host: str, path: str) -> bool:
+    normalized_path = path.rstrip("/") or "/"
+    if host == "weixin.qq.com":
+        return _matches_single_value_path(path, "/sph/")
+    return normalized_path == "/finder-preview/pages/sph"
+
+
 def _youtube_video_id(parsed: ParseResult) -> str:
     host = (parsed.hostname or "").lower()
     candidate = ""
@@ -108,24 +124,28 @@ def _youtube_video_id(parsed: ParseResult) -> str:
 _SOURCE_PLATFORMS: dict[str, SourcePlatformConfig] = {
     "x": SourcePlatformConfig(
         source_hosts=frozenset({"x.com", "www.x.com", "twitter.com", "www.twitter.com"}),
+        source_host_suffixes=frozenset(),
         download_hosts=frozenset({"video.twimg.com", "video-cf.twimg.com", "pbs.twimg.com"}),
         download_host_suffixes=frozenset(),
         path_matches=_matches_x_path,
     ),
     "douyin": SourcePlatformConfig(
         source_hosts=frozenset({"www.douyin.com", "m.douyin.com", "www.iesdouyin.com", "v.douyin.com"}),
+        source_host_suffixes=frozenset(),
         download_hosts=frozenset({"api-play-hl.amemv.com"}),
         download_host_suffixes=frozenset({"douyinvod.com"}),
         path_matches=_matches_douyin_path,
     ),
     "pipixia": SourcePlatformConfig(
         source_hosts=frozenset({"h5.pipix.com", "www.pipix.com"}),
+        source_host_suffixes=frozenset(),
         download_hosts=frozenset(),
         download_host_suffixes=frozenset(),
         path_matches=_matches_pipixia_path,
     ),
     "xiaohongshu": SourcePlatformConfig(
         source_hosts=frozenset({"www.xiaohongshu.com", "xhslink.com", "www.xhslink.com"}),
+        source_host_suffixes=frozenset(),
         download_hosts=frozenset(
             {
                 "sns-video-ak.xhscdn.com",
@@ -141,27 +161,87 @@ _SOURCE_PLATFORMS: dict[str, SourcePlatformConfig] = {
     ),
     "bilibili": SourcePlatformConfig(
         source_hosts=frozenset({"www.bilibili.com"}),
+        source_host_suffixes=frozenset(),
         download_hosts=frozenset(),
         download_host_suffixes=frozenset(),
         path_matches=_matches_bilibili_path,
     ),
     "youtube": SourcePlatformConfig(
         source_hosts=frozenset({"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}),
+        source_host_suffixes=frozenset(),
         download_hosts=frozenset(),
         download_host_suffixes=frozenset(),
         path_matches=_matches_youtube_path,
     ),
+    "wechat": SourcePlatformConfig(
+        source_hosts=frozenset({"mp.weixin.qq.com"}),
+        source_host_suffixes=frozenset(),
+        download_hosts=frozenset(),
+        download_host_suffixes=frozenset({"qpic.cn", "qq.com"}),
+        path_matches=_matches_wechat_path,
+    ),
+    "wechat_channels": SourcePlatformConfig(
+        source_hosts=frozenset({"weixin.qq.com", "channels.weixin.qq.com"}),
+        source_host_suffixes=frozenset(),
+        download_hosts=frozenset({
+            "finder.video.qq.com",
+            "video.qq.com",
+            "finder.video.weixin.qq.com",
+            "vweixinf.tc.qq.com",
+            "wxapp.tc.qq.com",
+            "mpvideo.qpic.cn",
+            "qpic.cn",
+        }),
+        download_host_suffixes=frozenset(),
+        path_matches=_matches_wechat_channels_path,
+    ),
+    "qstheory": SourcePlatformConfig(
+        source_hosts=frozenset({"qstheory.cn"}),
+        source_host_suffixes=frozenset({"qstheory.cn"}),
+        download_hosts=frozenset({"qstheory.cn"}),
+        download_host_suffixes=frozenset({"qstheory.cn", "v.news.cn"}),
+        path_matches=_matches_non_root_path,
+    ),
+    "cctv": SourcePlatformConfig(
+        source_hosts=frozenset({"cctv.com"}),
+        source_host_suffixes=frozenset({"cctv.com"}),
+        download_hosts=frozenset(),
+        download_host_suffixes=frozenset(),
+        path_matches=_matches_non_root_path,
+    ),
+    "cntv": SourcePlatformConfig(
+        source_hosts=frozenset({"12371.cn"}),
+        source_host_suffixes=frozenset({"12371.cn"}),
+        download_hosts=frozenset(),
+        download_host_suffixes=frozenset(),
+        path_matches=_matches_non_root_path,
+    ),
 }
 _SUPPORTED_SOURCE_HOSTS = frozenset(host for config in _SOURCE_PLATFORMS.values() for host in config.source_hosts)
+_SUPPORTED_SOURCE_HOST_SUFFIXES = frozenset(
+    suffix for config in _SOURCE_PLATFORMS.values() for suffix in config.source_host_suffixes
+)
 _ALL_ALLOWED_DOWNLOAD_HOSTS = frozenset(host for config in _SOURCE_PLATFORMS.values() for host in config.download_hosts)
 _ALL_ALLOWED_DOWNLOAD_HOST_SUFFIXES = frozenset(suffix for config in _SOURCE_PLATFORMS.values() for suffix in config.download_host_suffixes)
+
+
+def _canonicalize_douyin_modal_url(parsed: ParseResult) -> ParseResult:
+    """抖音精选/推荐/搜索/主页等页面以 `?modal_id=<视频ID>` 弹窗播放，改写为标准的 /video/<ID> 链接。"""
+    if (parsed.hostname or "").lower() != "www.douyin.com" or "modal_id" not in parsed.query:
+        return parsed
+    if _matches_douyin_path("www.douyin.com", parsed.path or "/"):
+        return parsed
+    values = [value for key, value in parse_qsl(parsed.query, keep_blank_values=True) if key == "modal_id"]
+    if len(values) != 1 or not values[0].isascii() or not values[0].isdigit():
+        return parsed
+    return parsed._replace(path=f"/video/{values[0]}", query="", params="", fragment="")
 
 
 def detect_source_platform(raw_url: str) -> str | None:
     parsed = urlparse(raw_url.strip())
     if parsed.scheme not in {"http", "https"}:
         return None
-    return _detect_source_platform_from_parsed(parsed)
+    return _detect_source_platform_from_parsed(_canonicalize_douyin_modal_url(parsed))
 
 
 def is_supported_source_url(raw_url: str) -> bool:
@@ -176,8 +256,26 @@ def normalize_extraction_source_url(raw_url: str) -> str:
     return _normalize_source_url(raw_url, for_extraction=True)
 
 
+def extract_wechat_channels_id(raw_url: str) -> str:
+    """Return the single opaque id from a supported Channels share URL."""
+    parsed = urlparse(raw_url.strip())
+    if detect_source_platform(raw_url) != "wechat_channels":
+        raise ValidationAppError("unsupported WeChat Channels URL", "请提供有效的微信视频号分享链接。")
+    host = (parsed.hostname or "").lower()
+    if host == "weixin.qq.com":
+        value = parsed.path.removeprefix("/sph/").rstrip("/")
+    else:
+        values = [value for key, value in parse_qsl(parsed.query, keep_blank_values=True) if key == "id"]
+        value = values[0] if len(values) == 1 else ""
+    if not _is_single_url_value(value):
+        raise ValidationAppError("invalid WeChat Channels share id", "微信视频号分享链接格式不正确。")
+    return unquote(value)
+
+
 def _normalize_source_url(raw_url: str, *, for_extraction: bool) -> str:
     parsed = urlparse(raw_url.strip())
+    if parsed.scheme in {"http", "https"}:
+        parsed = _canonicalize_douyin_modal_url(parsed)
     if parsed.scheme not in {"http", "https"}:
         raise ValidationAppError("invalid URL scheme", "链接格式不正确。")
     if parsed.username or parsed.password:
@@ -195,8 +293,11 @@ def _normalize_source_url(raw_url: str, *, for_extraction: bool) -> str:
     normalized_host = host.lower()
     platform = _detect_source_platform_from_parsed(parsed)
     if platform is None:
-        if normalized_host not in _SUPPORTED_SOURCE_HOSTS:
-            raise ValidationAppError("unsupported host", "目前只支持 X、抖音、皮皮虾、小红书、Bilibili 和 YouTube 公开链接。")
+        if not _is_supported_source_host(normalized_host):
+            raise ValidationAppError(
+                "unsupported host",
+                "目前只支持 X、抖音、皮皮虾、小红书、Bilibili、YouTube、微信、求是、央视和共产党员网公开链接。",
+            )
         raise ValidationAppError("unsupported source URL", "请提供公开分享链接。")
 
     normalized_query = _normalize_source_query(parsed, platform=platform, for_extraction=for_extraction)
@@ -207,6 +308,8 @@ def _normalize_source_url(raw_url: str, *, for_extraction: bool) -> str:
     elif platform == "youtube":
         normalized_netloc = "www.youtube.com"
         normalized_path, normalized_query = _normalize_youtube_target(parsed)
+    elif platform == "wechat_channels":
+        normalized_path = normalized_path.rstrip("/") or "/"
     normalized = parsed._replace(
         scheme="https",
         netloc=normalized_netloc,
@@ -229,6 +332,16 @@ def _normalize_source_query(parsed: ParseResult, *, platform: str, for_extractio
     elif platform == "bilibili":
         kept_keys = {"p"}
     elif platform == "youtube":
+        return ""
+    elif platform == "wechat_channels":
+        # The finder-preview variant carries the only required value in `id`.
+        # Drop tracking parameters while retaining that value for extraction and
+        # for job de-duplication.
+        items = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True) if key == "id"]
+        if parsed.hostname and parsed.hostname.lower() == "channels.weixin.qq.com":
+            if len(items) != 1 or not _is_single_url_value(items[0][1]):
+                raise ValidationAppError("invalid WeChat Channels share id", "微信视频号分享链接格式不正确。")
+            return urlencode(items)
         return ""
     else:
         return ""
@@ -317,7 +430,7 @@ def resolve_download_url(
 
     addresses = _resolve_addresses(normalized_host, port)
     for address in addresses:
-        if address.is_multicast or not address.is_global:
+        if not is_public_download_address(address):
             raise ProviderAppError("download URL points to a blocked address")
 
     normalized = parsed._replace(fragment="")
@@ -338,12 +451,42 @@ def _detect_source_platform_from_parsed(parsed: ParseResult) -> str | None:
     normalized_host = host.lower()
     path = parsed.path or "/"
     for name, config in _SOURCE_PLATFORMS.items():
-        if normalized_host not in config.source_hosts or not config.path_matches(normalized_host, path):
+        host_matches = normalized_host in config.source_hosts or any(
+            normalized_host.endswith(f".{suffix}") for suffix in config.source_host_suffixes
+        )
+        if not host_matches or not config.path_matches(normalized_host, path):
             continue
         if name == "youtube" and not _youtube_video_id(parsed):
             return None
+        if name == "wechat_channels":
+            if normalized_host == "weixin.qq.com":
+                value = parsed.path.removeprefix("/sph/").rstrip("/")
+                if not _is_single_url_value(value):
+                    return None
+            else:
+                query = parse_qsl(parsed.query, keep_blank_values=True)
+                id_values = [value for key, value in query if key == "id"]
+                if len(id_values) != 1 or not _is_single_url_value(id_values[0]):
+                    return None
         return name
     return None
+
+
+def _is_supported_source_host(host: str) -> bool:
+    return host in _SUPPORTED_SOURCE_HOSTS or any(host.endswith(f".{suffix}") for suffix in _SUPPORTED_SOURCE_HOST_SUFFIXES)
+
+
+def _is_single_url_value(value: str) -> bool:
+    if not value or "/" in value or "\\" in value or _INVALID_PERCENT_ENCODING_RE.search(value):
+        return False
+    for _ in range(8):
+        decoded = unquote(value)
+        if decoded == value:
+            return True
+        value = decoded
+        if "/" in value or "\\" in value:
+            return False
+    return False
 
 
 def _resolve_source_platform(*, source_url: str | None, base_url: str | None) -> str | None:
@@ -399,6 +542,18 @@ def _is_allowed_download_host(
 def _ensure_no_control_chars(value: str) -> None:
     if any(ord(char) < 32 or ord(char) == 127 for char in value):
         raise ProviderAppError("download URL contains control characters")
+
+
+# Clash/Surge 等代理工具的 fake-ip DNS 模式会把所有域名解析到 198.18.0.0/15（RFC 2544 测试网段，
+# 公网不会路由）。主机名已先通过平台下载域名白名单，因此仅额外放行这一段，其余私网/回环/链路本地
+# 地址仍然拒绝。
+_PROXY_FAKE_IP_NETWORK: IPv4Network = ip_network("198.18.0.0/15")  # type: ignore[assignment]
+
+
+def is_public_download_address(address: IPv4Address | IPv6Address) -> bool:
+    if address.is_multicast:
+        return False
+    return address.is_global or address in _PROXY_FAKE_IP_NETWORK
 
 
 def _resolve_addresses(host: str, port: int) -> tuple[IPAddress, ...]:

@@ -22,13 +22,14 @@ if str(SERVER_ROOT) not in sys.path:
 
 from app.api.deps import build_container
 from app.core.config import Settings
-from app.core.errors import AuthorizationError, DownloadAppError, ProviderAppError
+from app.core.errors import AuthorizationError, DownloadAppError, ProviderAppError, ValidationAppError
 from app.domain.models import ArtifactRole, DeliveryMode, Device, ExtractedMedia, JobStatus, JobType, Platform
 from app.main import app
 from app.services.jobs import BackgroundJobRunner, JobService
 from app.services.media_downloader import MediaDownloader
 from app.services.repositories import DeviceRepository
 from app.services.url_tools import (
+    detect_source_platform,
     is_supported_source_url,
     normalize_extraction_source_url,
     normalize_source_url,
@@ -36,6 +37,16 @@ from app.services.url_tools import (
     validate_download_url,
 )
 from app.workers.download_job_worker import DownloadJobWorker
+
+
+class _EmptyStdout:
+    """模拟没有任何输出行的子进程 stdout。"""
+
+    def __iter__(self):
+        return iter(())
+
+    def close(self) -> None:
+        return None
 
 
 class AppTests(unittest.TestCase):
@@ -102,6 +113,7 @@ class AppTests(unittest.TestCase):
     def test_health_returns_local_proof_for_nonce(self) -> None:
         response = self.client.get("/api/v1/health?nonce=abc")
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["data"]["backend_api_version"], 3)
         self.assertEqual(
             response.json()["data"]["local_proof"],
             "727e536b61b913c00f128e5a00319a68ec7a4ffdad3218f9b9006f871583b05e",
@@ -2577,6 +2589,172 @@ class AppTests(unittest.TestCase):
         self.assertNotIn("--downloader", commands[1])
         self.assertNotIn("--downloader-args", commands[1])
 
+    def test_delegate_download_builtin_fallback_discards_stale_partial_files(self) -> None:
+        self.container.settings.performance_mode = "auto"
+        worker = DownloadJobWorker(
+            settings=self.container.settings,
+            jobs=self.container.job_service._repository,
+            artifacts=self.container.artifact_service._artifacts,
+            selector=self.container.job_service._runner.worker._selector,
+        )
+        artifacts_dir = self.container.settings.artifacts_dir
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        partial = artifacts_dir / "job-416.fhls-1692.mp4.part"
+        commands: list[list[str]] = []
+        partial_seen_by_retry: list[bool] = []
+
+        def fake_run_once(*, job_id: str, command: list[str], source_url: str) -> None:
+            commands.append(command)
+            if len(commands) == 1:
+                partial.write_bytes(b"stale")
+                raise DownloadAppError("aria2c exited with code 1", "下载视频失败，请稍后重试。")
+            partial_seen_by_retry.append(partial.exists())
+
+        command = ["yt-dlp", "--downloader", "aria2c", "--downloader-args", "aria2c:-x 8", "--", "https://x.com/demo/status/1"]
+        with patch.object(worker, "_raise_if_job_canceled", return_value=None):
+            with patch.object(worker, "_run_delegate_download_once", side_effect=fake_run_once):
+                worker._run_delegate_download_with_retries(job_id="job-416", command=command, source_url="https://x.com/demo/status/1")
+
+        self.assertNotIn("--downloader", commands[1])
+        self.assertEqual(partial_seen_by_retry, [False])
+
+    def test_delegate_download_retries_http_416_from_scratch(self) -> None:
+        worker = DownloadJobWorker(
+            settings=self.container.settings,
+            jobs=self.container.job_service._repository,
+            artifacts=self.container.artifact_service._artifacts,
+            selector=self.container.job_service._runner.worker._selector,
+        )
+        artifacts_dir = self.container.settings.artifacts_dir
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        partial = artifacts_dir / "job-416b.fhls-1692.mp4.part"
+        partial.write_bytes(b"stale")
+        calls = 0
+        partial_seen_by_retry: list[bool] = []
+
+        def fake_run_once(*, job_id: str, command: list[str], source_url: str) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise DownloadAppError("unable to download video data: HTTP Error 416: Range Not Satisfiable", "下载视频失败，请稍后重试。")
+            partial_seen_by_retry.append(partial.exists())
+
+        with patch.object(worker, "_raise_if_job_canceled", return_value=None):
+            with patch.object(worker, "_run_delegate_download_once", side_effect=fake_run_once):
+                worker._run_delegate_download_with_retries(
+                    job_id="job-416b",
+                    command=["yt-dlp", "--", "https://x.com/demo/status/2"],
+                    source_url="https://x.com/demo/status/2",
+                )
+
+        self.assertEqual(calls, 2)
+        self.assertEqual(partial_seen_by_retry, [False])
+
+    def _delegate_progress_fixture(self):
+        device = DeviceRepository(self.container.database).create(
+            name="Progress Device",
+            platform=Platform.IOS,
+            app_version="1.0",
+            token_hash=f"progress-{time.monotonic_ns()}",
+        )
+        job = self.container.job_service._repository.create(
+            device_id=device.id,
+            source_url="https://x.com/demo/status/3",
+            normalized_url="https://x.com/demo/status/3",
+            selected_quality=None,
+        )
+        self.container.job_service._repository.transition_status(
+            job.id, from_statuses={job.status}, to_status=JobStatus.DOWNLOADING, progress=45
+        )
+        worker = DownloadJobWorker(
+            settings=self.container.settings,
+            jobs=self.container.job_service._repository,
+            artifacts=self.container.artifact_service._artifacts,
+            selector=self.container.job_service._runner.worker._selector,
+        )
+        artifacts_dir = self.container.settings.artifacts_dir
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        return job, worker, artifacts_dir
+
+    def test_delegate_download_reports_progress_from_growing_partial_file(self) -> None:
+        job, worker, artifacts_dir = self._delegate_progress_fixture()
+        partial = artifacts_dir / f"{job.id}.mp4.part"
+
+        class SilentProcess:
+            # 模拟 aria2c 接管下载：stdout 没有任何 yt-dlp 进度行，只有落盘文件在增长。
+            stdout = _EmptyStdout()
+            stderr = None
+
+            def wait(self, timeout: float | None = None) -> int:
+                for _ in range(4):
+                    with partial.open("ab") as handle:
+                        handle.write(b"x" * 1024 * 1024)
+                    time.sleep(0.15)
+                return 0
+
+        with patch("app.workers.download_job_worker._PARTIAL_POLL_INTERVAL_SECONDS", 0.05):
+            with patch("app.workers.download_job_worker.subprocess.Popen", return_value=SilentProcess()):
+                worker._run_delegate_download(job_id=job.id, command=["yt-dlp", "--", "https://x.com/demo/status/3"])
+
+        updated = self.container.job_service._repository.get(job.id)
+        self.assertGreaterEqual(updated.downloaded_bytes or 0, 1024 * 1024)
+        self.assertGreater(updated.progress, 45)
+
+    def test_delegate_download_growing_partial_file_prevents_watchdog_timeout(self) -> None:
+        job, worker, artifacts_dir = self._delegate_progress_fixture()
+        partial = artifacts_dir / f"{job.id}.mp4.part"
+        self.container.settings.provider_timeout_seconds = 1
+
+        class SlowProcess:
+            stdout = _EmptyStdout()
+            stderr = None
+
+            def __init__(self) -> None:
+                self.steps = 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                if self.steps >= 5:
+                    return 0
+                self.steps += 1
+                with partial.open("ab") as handle:
+                    handle.write(b"x" * 1024)
+                time.sleep(0.4)
+                raise subprocess.TimeoutExpired(cmd="yt-dlp", timeout=timeout or 1)
+
+        # 桩掉真实的进程组终止，避免看门狗误触发时 killpg 误杀测试进程自身。
+        with patch("app.workers.download_job_worker._PARTIAL_POLL_INTERVAL_SECONDS", 0.05):
+            with patch("app.workers.download_job_worker.subprocess.Popen", return_value=SlowProcess()):
+                with patch.object(worker, "_terminate_delegate_process", side_effect=AssertionError("watchdog must not fire")):
+                    worker._run_delegate_download(job_id=job.id, command=["yt-dlp", "--", "https://x.com/demo/status/3"])
+
+    def test_delegate_download_stalled_partial_file_still_times_out(self) -> None:
+        job, worker, artifacts_dir = self._delegate_progress_fixture()
+        (artifacts_dir / f"{job.id}.mp4.part").write_bytes(b"x" * 1024)
+        self.container.settings.provider_timeout_seconds = 1
+
+        class StalledProcess:
+            stdout = _EmptyStdout()
+            stderr = None
+
+            def wait(self, timeout: float | None = None) -> int:
+                if getattr(self, "killed", False):
+                    return -9
+                time.sleep(0.2)
+                raise subprocess.TimeoutExpired(cmd="yt-dlp", timeout=timeout or 1)
+
+        process = StalledProcess()
+
+        def fake_terminate(proc) -> None:
+            proc.killed = True
+
+        with patch("app.workers.download_job_worker._PARTIAL_POLL_INTERVAL_SECONDS", 0.05):
+            with patch("app.workers.download_job_worker.subprocess.Popen", return_value=process):
+                with patch.object(worker, "_terminate_delegate_process", side_effect=fake_terminate):
+                    with self.assertRaises(DownloadAppError) as ctx:
+                        worker._run_delegate_download(job_id=job.id, command=["yt-dlp", "--", "https://x.com/demo/status/3"])
+
+        self.assertIn("timed out", ctx.exception.message)
+
     def test_delegate_download_fails_after_timeout_retries_are_exhausted(self) -> None:
         worker = DownloadJobWorker(
             settings=self.container.settings,
@@ -2872,6 +3050,43 @@ class AppTests(unittest.TestCase):
         normalized = normalize_extraction_source_url("https://x.com/demo/status/123?s=20")
         self.assertEqual(normalized, "https://x.com/demo/status/123")
 
+    def test_normalize_source_url_rewrites_douyin_modal_id_to_video_url(self) -> None:
+        cases = [
+            "https://www.douyin.com/jingxuan?modal_id=7704938204651571881",
+            "https://www.douyin.com/jingxuan/dance?modal_id=7704938204651571881&from=x",
+            "https://www.douyin.com/user/MS4wLjABAAAA?modal_id=7704938204651571881",
+            "https://www.douyin.com/search/demo?aid=1&modal_id=7704938204651571881&type=general",
+        ]
+        expected = "https://www.douyin.com/video/7704938204651571881"
+        for url in cases:
+            with self.subTest(url=url):
+                self.assertEqual(normalize_source_url(url), expected)
+                self.assertEqual(normalize_extraction_source_url(url), expected)
+                self.assertEqual(detect_source_platform(url), "douyin")
+
+    def test_normalize_source_url_rejects_invalid_douyin_modal_id(self) -> None:
+        cases = [
+            "https://www.douyin.com/jingxuan?modal_id=",
+            "https://www.douyin.com/jingxuan?modal_id=abc",
+            "https://www.douyin.com/jingxuan?modal_id=123/456",
+            "https://www.douyin.com/jingxuan?modal_id=1&modal_id=2",
+            "https://www.douyin.com/jingxuan",
+            "https://m.douyin.com/jingxuan?modal_id=7704938204651571881",
+        ]
+        for url in cases:
+            with self.subTest(url=url):
+                self.assertIsNone(detect_source_platform(url))
+                with self.assertRaises(ValidationAppError):
+                    normalize_source_url(url)
+
+    def test_normalize_source_url_keeps_canonical_douyin_video_url(self) -> None:
+        url = "https://www.douyin.com/video/7704938204651571881"
+        self.assertEqual(normalize_source_url(url), url)
+        self.assertEqual(
+            normalize_source_url("https://www.douyin.com/video/7704938204651571881?modal_id=1"),
+            url,
+        )
+
     def test_normalize_source_url_keeps_bilibili_page_parameter(self) -> None:
         normalized = normalize_source_url(
             "https://www.bilibili.com/video/BV1sRoHB5EHC/?p=2&spm_id_from=333.1007.tianma.1-2-2.click"
@@ -2914,6 +3129,53 @@ class AppTests(unittest.TestCase):
         for url in invalid_urls:
             with self.subTest(url=url):
                 self.assertFalse(is_supported_source_url(url))
+
+    def test_specialized_video_pages_are_supported_and_normalized(self) -> None:
+        cases = {
+            "https://mp.weixin.qq.com/s/demo?scene=1#wechat_redirect": (
+                "wechat",
+                "https://mp.weixin.qq.com/s/demo",
+            ),
+            "https://www.qstheory.cn/2026-01/01/c_123.htm?source=share": (
+                "qstheory",
+                "https://www.qstheory.cn/2026-01/01/c_123.htm",
+            ),
+            "https://tv.cctv.com/2026/01/01/VIDEexample.shtml?spm=1": (
+                "cctv",
+                "https://tv.cctv.com/2026/01/01/VIDEexample.shtml",
+            ),
+            "https://dslm.12371.cn/2026/01/01/VIDEexample.shtml?from=share": (
+                "cntv",
+                "https://dslm.12371.cn/2026/01/01/VIDEexample.shtml",
+            ),
+        }
+
+        from app.services.url_tools import detect_source_platform
+
+        for url, (platform, normalized) in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(detect_source_platform(url), platform)
+                self.assertEqual(normalize_source_url(url), normalized)
+
+    def test_specialized_video_hosts_reject_home_pages(self) -> None:
+        for url in (
+            "https://mp.weixin.qq.com/",
+            "https://www.qstheory.cn/",
+            "https://tv.cctv.com/",
+            "https://www.12371.cn/",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(is_supported_source_url(url))
+
+    def test_qstheory_allows_current_xinhua_video_cdn(self) -> None:
+        fake_infos = [(None, None, None, None, ("8.8.8.8", 443))]
+        with patch("app.services.url_tools.socket.getaddrinfo", return_value=fake_infos):
+            resolved = resolve_download_url(
+                "https://vodpub11.v.news.cn/yqfbzx-original/demo.mp4",
+                source_url="https://www.qstheory.cn/20260415/example/c.html",
+            )
+
+        self.assertEqual(resolved.host, "vodpub11.v.news.cn")
 
     def test_resolve_download_url_rejects_non_default_https_port(self) -> None:
         with self.assertRaises(ProviderAppError) as context:
@@ -2981,12 +3243,33 @@ class AppTests(unittest.TestCase):
                     allowed_addresses=("8.8.8.8",),
                     output_path=output_path,
                     timeout_seconds=5,
+                    request_headers=(("Referer", "https://mp.weixin.qq.com/s/demo"),),
                 )
 
         self.assertEqual(calls, [("8.8.8.8", 443)])
         self.assertEqual(output_path.read_bytes(), expected_body)
         self.assertIn(b"Host: video.twimg.com", fake_socket.request)
         self.assertIn(b"GET /media/clip.mp4;stream=1?tag=1 HTTP/1.1", fake_socket.request)
+        self.assertIn(b"User-Agent: Mozilla/5.0", fake_socket.request)
+        self.assertIn(b"Accept-Language: zh-CN", fake_socket.request)
+        self.assertIn(b"Referer: https://mp.weixin.qq.com/s/demo", fake_socket.request)
+
+    def test_media_downloader_rejects_unsafe_request_headers(self) -> None:
+        downloader = MediaDownloader()
+        for headers in (
+            (("Host", "attacker.example"),),
+            (("Range", "bytes=0-1"),),
+            (("Referer", "https://example.com/\r\nX-Evil: true"),),
+        ):
+            with self.subTest(headers=headers):
+                with self.assertRaises(DownloadAppError):
+                    downloader.download(
+                        url="https://video.twimg.com/media/clip.mp4",
+                        allowed_addresses=("8.8.8.8",),
+                        output_path=self.container.settings.artifacts_dir / "unsafe-headers.part",
+                        timeout_seconds=5,
+                        request_headers=headers,
+                    )
 
     def test_media_downloader_rejects_large_content_length(self) -> None:
         class FakeSocket:
@@ -3548,6 +3831,67 @@ class AppTests(unittest.TestCase):
         extract_mock.assert_called_once_with(
             "https://www.xiaohongshu.com/explore/69adbfa5000000002602e9b0?xsec_token=test-token"
         )
+
+    def test_worker_dispatches_cntv_capture_and_completes_job(self) -> None:
+        device = DeviceRepository(self.container.database).create(
+            name="CNTV Worker Device",
+            platform=Platform.MACOS,
+            app_version="1.0",
+            token_hash="cntv-worker-device",
+        )
+        source_url = "https://tv.cctv.com/2026/01/01/VIDEexample.shtml"
+        job = self.container.job_service._repository.create(
+            device_id=device.id,
+            source_url=source_url,
+            normalized_url=source_url,
+            selected_quality=None,
+        )
+        self.container.job_service._repository.update_status(job.id, status=JobStatus.QUEUED, progress=0)
+        capture_calls: list[dict[str, object]] = []
+
+        class FakeCntvCapture:
+            def download(self, **kwargs: object) -> Path:
+                capture_calls.append(kwargs)
+                progress_callback = kwargs["progress_callback"]
+                progress_callback(50, "正在捕获")
+                output_path = Path(kwargs["output_path"])
+                output_path.write_bytes(b"captured-video")
+                return output_path
+
+        selector = self.container.job_service._runner.worker._selector
+        worker = DownloadJobWorker(
+            settings=self.container.settings,
+            jobs=self.container.job_service._repository,
+            artifacts=self.container.artifact_service._artifacts,
+            selector=selector,
+            cntv_capture=FakeCntvCapture(),
+        )
+        extracted = ExtractedMedia(
+            provider="specialized-page",
+            title="央视高清测试",
+            author_handle="央视网",
+            thumbnail_url=None,
+            direct_url=None,
+            webpage_url=source_url,
+            file_extension="mp4",
+            delivery_mode=DeliveryMode.DELEGATE_CNTV_CAPTURE,
+            media_id="e942b1e45ceb41a2a4d7cbb3f515d932",
+            duration_seconds=60.0,
+        )
+
+        with patch.object(worker._selector, "extract", return_value=extracted):
+            with patch.object(worker, "_probe_media_details", return_value={}):
+                with patch.object(worker, "_should_generate_thumbnail", return_value=False):
+                    worker.run(job.id)
+
+        completed = self.container.job_service._repository.get(job.id)
+        self.assertEqual(completed.status, JobStatus.COMPLETED)
+        self.assertEqual(completed.provider, "specialized-page")
+        self.assertEqual(capture_calls[0]["site_name"], "cctv")
+        self.assertEqual(capture_calls[0]["media_id"], "e942b1e45ceb41a2a4d7cbb3f515d932")
+        self.assertEqual(capture_calls[0]["proxy"], self.container.settings.ytdlp_proxy)
+        artifact = self.container.artifact_service._artifacts.get(completed.artifact_id)
+        self.assertEqual(Path(artifact.storage_path).read_bytes(), b"captured-video")
         self.assertFalse((self.container.settings.artifacts_dir / "title.mp4.part").exists())
 
     def test_worker_stores_direct_video_in_videos_directory(self) -> None:
@@ -3594,7 +3938,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(Path(artifact.storage_path).parent.name, "Videos")
         self.assertTrue(Path(artifact.storage_path).exists())
 
-    def test_worker_stores_direct_video_in_author_subdirectory(self) -> None:
+    def test_worker_stores_direct_video_flat_in_videos_directory_even_with_author(self) -> None:
         device = DeviceRepository(self.container.database).create(
             name="Worker Device",
             platform=Platform.IOS,
@@ -3634,7 +3978,7 @@ class AppTests(unittest.TestCase):
         artifact = self.container.artifact_service._artifacts.get(updated.artifact_id)
         self.assertEqual(
             Path(artifact.storage_path).parent.relative_to(self.container.settings.artifacts_dir.resolve()),
-            Path("Videos/Video Author"),
+            Path("Videos"),
         )
         self.assertEqual(artifact.file_name, "video title.mp4")
         self.assertTrue(Path(artifact.storage_path).exists())
@@ -4739,6 +5083,167 @@ class AppTests(unittest.TestCase):
         artifact = self.container.artifact_service._artifacts.get(updated.artifact_id)
         self.assertEqual(artifact.file_name, "title.mp4")
 
+    def test_worker_keeps_cookies_when_aria2_fails_after_login_retry(self) -> None:
+        device = DeviceRepository(self.container.database).create(
+            name="Worker Device",
+            platform=Platform.IOS,
+            app_version="1.0",
+            token_hash="worker-aria2-cookie-fallback",
+        )
+        job = self.container.job_service._repository.create(
+            device_id=device.id,
+            source_url="https://www.youtube.com/watch?v=jJJHImdrtEM",
+            normalized_url="https://www.youtube.com/watch?v=jJJHImdrtEM",
+            selected_quality=None,
+        )
+        self.container.settings.youtube_cookies_from_browser = "chrome"
+        self.container.settings.youtube_cookies_disabled = False
+        self.container.settings.ytdlp_external_downloader = "aria2c"
+        worker = DownloadJobWorker(
+            settings=self.container.settings,
+            jobs=self.container.job_service._repository,
+            artifacts=self.container.artifact_service._artifacts,
+            selector=self.container.job_service._runner.worker._selector,
+            downloader=self.container.job_service._runner.worker._downloader,
+        )
+        extracted = ExtractedMedia(
+            provider="yt-dlp",
+            title="title",
+            author_handle="author",
+            thumbnail_url=None,
+            direct_url=None,
+            webpage_url="https://www.youtube.com/watch?v=jJJHImdrtEM",
+            file_extension="mp4",
+            delivery_mode=DeliveryMode.DELEGATE_YTDLP,
+        )
+        artifacts_dir = self.container.settings.artifacts_dir
+        commands: list[list[str]] = []
+
+        class FakeStdout:
+            def __init__(self, lines: list[str]) -> None:
+                self._lines = lines
+
+            def __iter__(self):
+                return iter(self._lines)
+
+            def close(self) -> None:
+                return None
+
+        class FakeProcess:
+            def __init__(self, command: list[str]) -> None:
+                commands.append(command)
+                has_cookies = "--cookies-from-browser" in command
+                has_aria2 = "--downloader" in command
+                if not has_cookies:
+                    lines = ["ERROR: [youtube] Sign in to confirm you're not a bot\n"]
+                elif has_aria2:
+                    lines = [
+                        "ERROR: aria2c exited with code 1\n",
+                        "SSL/TLS handshake failure: Connection aborted\n",
+                    ]
+                else:
+                    lines = []
+                self.stdout = FakeStdout(lines)
+                self.stderr = None
+
+            def wait(self, timeout: int) -> int:
+                command = commands[-1]
+                if "--cookies-from-browser" in command and "--downloader" not in command:
+                    (artifacts_dir / f"{job.id}.mp4").write_bytes(b"video")
+                    return 0
+                return 1
+
+        with patch.object(worker._selector, "extract", return_value=extracted):
+            with patch.object(worker, "_probe_media_details", return_value={}):
+                with patch(
+                    "app.workers.download_job_worker.subprocess.Popen",
+                    side_effect=lambda command, **kwargs: FakeProcess(command),
+                ):
+                    worker.run(job.id)
+
+        self.assertEqual(len(commands), 3)
+        self.assertNotIn("--cookies-from-browser", commands[0])
+        self.assertIn("--downloader", commands[0])
+        self.assertIn("--cookies-from-browser", commands[1])
+        self.assertIn("--downloader", commands[1])
+        self.assertIn("--cookies-from-browser", commands[2])
+        self.assertNotIn("--downloader", commands[2])
+        updated = self.container.job_service._repository.get(job.id)
+        self.assertEqual(updated.status, JobStatus.COMPLETED)
+
+    def test_worker_retries_x_missing_video_error_with_chrome_cookie(self) -> None:
+        device = DeviceRepository(self.container.database).create(
+            name="Worker Device",
+            platform=Platform.IOS,
+            app_version="1.0",
+            token_hash="worker-x-missing-video-retry",
+        )
+        job = self.container.job_service._repository.create(
+            device_id=device.id,
+            source_url="https://x.com/tinyquinn03/status/2097447531609240056",
+            normalized_url="https://x.com/tinyquinn03/status/2097447531609240056",
+            selected_quality=None,
+        )
+        self.container.settings.youtube_cookies_from_browser = "chrome"
+        self.container.settings.youtube_cookies_disabled = False
+        worker = DownloadJobWorker(
+            settings=self.container.settings,
+            jobs=self.container.job_service._repository,
+            artifacts=self.container.artifact_service._artifacts,
+            selector=self.container.job_service._runner.worker._selector,
+            downloader=self.container.job_service._runner.worker._downloader,
+        )
+        extracted = ExtractedMedia(
+            provider="yt-dlp",
+            title="title",
+            author_handle="author",
+            thumbnail_url=None,
+            direct_url=None,
+            webpage_url="https://x.com/tinyquinn03/status/2097447531609240056",
+            file_extension="mp4",
+            delivery_mode=DeliveryMode.DELEGATE_YTDLP,
+        )
+        artifacts_dir = self.container.settings.artifacts_dir
+        commands: list[list[str]] = []
+
+        class FakeStdout:
+            def __init__(self, lines: list[str]) -> None:
+                self._lines = lines
+
+            def __iter__(self):
+                return iter(self._lines)
+
+            def close(self) -> None:
+                return None
+
+        class FakeProcess:
+            def __init__(self, command: list[str]) -> None:
+                commands.append(command)
+                self.stdout = FakeStdout(
+                    ["ERROR: [twitter] 2097447531609240056: No video could be found in this tweet\n"]
+                    if len(commands) == 1
+                    else []
+                )
+                self.stderr = None
+
+            def wait(self, timeout: int) -> int:
+                if len(commands) == 1:
+                    return 1
+                (artifacts_dir / f"{job.id}.mp4").write_bytes(b"video")
+                return 0
+
+        with patch.object(worker._selector, "extract", return_value=extracted):
+            with patch.object(worker, "_probe_media_details", return_value={}):
+                with patch("app.workers.download_job_worker.subprocess.Popen", side_effect=lambda command, **kwargs: FakeProcess(command)):
+                    worker.run(job.id)
+
+        self.assertEqual(len(commands), 2)
+        self.assertNotIn("--cookies-from-browser", commands[0])
+        self.assertIn("--cookies-from-browser", commands[1])
+        self.assertIn("chrome", commands[1])
+        updated = self.container.job_service._repository.get(job.id)
+        self.assertEqual(updated.status, JobStatus.COMPLETED)
+
     def test_worker_does_not_retry_delegate_login_error_without_cookie_source(self) -> None:
         device = DeviceRepository(self.container.database).create(
             name="Worker Device",
@@ -5217,7 +5722,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(Path(artifact.storage_path).name, "Readable Title.webm")
         self.assertEqual(
             Path(artifact.storage_path).parent.relative_to(self.container.settings.artifacts_dir.resolve()),
-            Path("Videos/author"),
+            Path("Videos"),
         )
 
     def test_worker_delegate_download_does_not_add_youtube_runtime_flags_for_bilibili(self) -> None:

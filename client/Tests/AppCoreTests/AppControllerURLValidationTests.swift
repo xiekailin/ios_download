@@ -37,6 +37,16 @@ import Testing
     #expect(!AppController.isSecureCloudCookieBaseURL(URL(string: "http://124.221.197.94:18767")!))
 }
 
+@Test func appControllerAcceptsDouyinModalIDURLs() {
+    #expect(AppController.isValidSupportedSourceURL("https://www.douyin.com/jingxuan?modal_id=7704938204651571881"))
+    #expect(AppController.isValidSupportedSourceURL("https://www.douyin.com/user/MS4wLjABAAAA?modal_id=7704938204651571881"))
+    #expect(!AppController.isValidSupportedSourceURL("https://www.douyin.com/jingxuan"))
+    #expect(!AppController.isValidSupportedSourceURL("https://www.douyin.com/jingxuan?modal_id="))
+    #expect(!AppController.isValidSupportedSourceURL("https://www.douyin.com/jingxuan?modal_id=abc"))
+    #expect(!AppController.isValidSupportedSourceURL("https://www.douyin.com/jingxuan?modal_id=1&modal_id=2"))
+    #expect(!AppController.isValidSupportedSourceURL("https://m.douyin.com/jingxuan?modal_id=7704938204651571881"))
+}
+
 @Test func appControllerAcceptsSupportedSourceURLs() {
     #expect(AppController.isValidSupportedSourceURL("https://x.com/demo/status/1"))
     #expect(AppController.isValidSupportedSourceURL("https://x.com/i/status/1"))
@@ -54,6 +64,12 @@ import Testing
     #expect(AppController.isValidSupportedSourceURL("https://www.youtube.com/watch?v=GEFehFHg_os"))
     #expect(AppController.isValidSupportedSourceURL("https://youtu.be/GEFehFHg_os"))
     #expect(AppController.isValidSupportedSourceURL("https://www.youtube.com/shorts/GEFehFHg_os"))
+    #expect(AppController.isValidSupportedSourceURL("https://mp.weixin.qq.com/s/demo"))
+    #expect(AppController.isValidSupportedSourceURL("https://weixin.qq.com/sph/AJseS1Gmt"))
+    #expect(AppController.isValidSupportedSourceURL("https://channels.weixin.qq.com/finder-preview/pages/sph?id=AJseS1Gmt"))
+    #expect(AppController.isValidSupportedSourceURL("https://www.qstheory.cn/2026-01/01/c_123.htm"))
+    #expect(AppController.isValidSupportedSourceURL("https://tv.cctv.com/2026/01/01/VIDEexample.shtml"))
+    #expect(AppController.isValidSupportedSourceURL("https://dslm.12371.cn/2026/01/01/VIDEexample.shtml"))
     #expect(!AppController.isValidSupportedSourceURL("https://example.com/demo/status/1"))
     #expect(!AppController.isValidSupportedSourceURL("not-a-url"))
     #expect(!AppController.isValidSupportedSourceURL("https://x.com/home"))
@@ -90,6 +106,16 @@ import Testing
     #expect(!AppController.isValidSupportedSourceURL("https://www.youtube.com/watch"))
     #expect(!AppController.isValidSupportedSourceURL("https://youtu.be/"))
     #expect(!AppController.isValidSupportedSourceURL("https://youtu.be/shorts/GEFehFHg_os"))
+    #expect(!AppController.isValidSupportedSourceURL("https://mp.weixin.qq.com/"))
+    #expect(!AppController.isValidSupportedSourceURL("https://weixin.qq.com/sph/"))
+    #expect(!AppController.isValidSupportedSourceURL("https://weixin.qq.com/sph/AJseS1Gmt/extra"))
+    #expect(!AppController.isValidSupportedSourceURL("https://channels.weixin.qq.com/finder-preview/pages/sph"))
+    #expect(!AppController.isValidSupportedSourceURL("https://channels.weixin.qq.com/finder-preview/pages/sph?id="))
+    #expect(!AppController.isValidSupportedSourceURL("https://channels.weixin.qq.com/finder-preview/pages/sph?id=first&id=second"))
+    #expect(!AppController.isValidSupportedSourceURL("https://channels.weixin.qq.com.evil.example/finder-preview/pages/sph?id=AJseS1Gmt"))
+    #expect(!AppController.isValidSupportedSourceURL("https://www.qstheory.cn/"))
+    #expect(!AppController.isValidSupportedSourceURL("https://tv.cctv.com/"))
+    #expect(!AppController.isValidSupportedSourceURL("https://www.12371.cn/"))
 }
 
 @Test func appControllerAcceptsYouTubeChannelVideoHomeURLs() {

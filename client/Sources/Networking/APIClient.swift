@@ -111,6 +111,155 @@ public struct APIClient: Sendable, ClientAPI {
         return response.data.toDomain()
     }
 
+    public func wechatChannelsCookieStatus(token: String) async throws -> WechatChannelsCookieStatus {
+        let endpoint = baseURL.appending(path: "/api/v1/wechat-channels/cookies/status")
+        let response: DataEnvelope<WechatChannelsCookieStatusDTO> = try await sendWithoutBody(
+            endpoint: endpoint,
+            method: "GET",
+            bearerToken: token
+        )
+        return response.data.toDomain()
+    }
+
+    public func uploadWechatChannelsCookies(fileURL: URL, token: String) async throws -> WechatChannelsCookieStatus {
+        try await uploadWechatChannelsCookieFile(
+            fileURL: fileURL,
+            token: token,
+            path: "/api/v1/wechat-channels/cookies"
+        )
+    }
+
+    public func deleteWechatChannelsCookies(token: String) async throws -> WechatChannelsCookieStatus {
+        let endpoint = baseURL.appending(path: "/api/v1/wechat-channels/cookies")
+        let response: DataEnvelope<WechatChannelsCookieStatusDTO> = try await sendWithoutBody(
+            endpoint: endpoint,
+            method: "DELETE",
+            bearerToken: token
+        )
+        return response.data.toDomain()
+    }
+
+    public func startWechatChannelsBrowserLogin(token: String) async throws -> WechatChannelsBrowserLoginStatus {
+        let endpoint = baseURL.appending(path: "/api/v1/wechat-channels/browser-login/start")
+        let response: DataEnvelope<WechatChannelsBrowserLoginStatusDTO> = try await sendWithoutBody(
+            endpoint: endpoint,
+            method: "POST",
+            bearerToken: token
+        )
+        return response.data.toDomain()
+    }
+
+    public func saveWechatChannelsBrowserLogin(token: String) async throws -> WechatChannelsCookieStatus {
+        let endpoint = baseURL.appending(path: "/api/v1/wechat-channels/browser-login/save")
+        let response: DataEnvelope<WechatChannelsCookieStatusDTO> = try await sendWithoutBody(
+            endpoint: endpoint,
+            method: "POST",
+            bearerToken: token
+        )
+        return response.data.toDomain()
+    }
+
+    public func cancelWechatChannelsBrowserLogin(token: String) async throws -> WechatChannelsBrowserLoginStatus {
+        let endpoint = baseURL.appending(path: "/api/v1/wechat-channels/browser-login")
+        let response: DataEnvelope<WechatChannelsBrowserLoginStatusDTO> = try await sendWithoutBody(
+            endpoint: endpoint,
+            method: "DELETE",
+            bearerToken: token
+        )
+        return response.data.toDomain()
+    }
+
+    public func wechatArticlesLoginStatus(token: String) async throws -> WechatArticlesLoginStatus {
+        try await wechatArticlesLoginCall(path: "/api/v1/wechat-articles/login/status", method: "GET", token: token)
+    }
+
+    public func startWechatArticlesLogin(token: String) async throws -> WechatArticlesLoginStatus {
+        try await wechatArticlesLoginCall(path: "/api/v1/wechat-articles/login/start", method: "POST", token: token)
+    }
+
+    public func saveWechatArticlesLogin(token: String) async throws -> WechatArticlesLoginStatus {
+        try await wechatArticlesLoginCall(path: "/api/v1/wechat-articles/login/save", method: "POST", token: token)
+    }
+
+    public func deleteWechatArticlesLogin(token: String) async throws -> WechatArticlesLoginStatus {
+        try await wechatArticlesLoginCall(path: "/api/v1/wechat-articles/login", method: "DELETE", token: token)
+    }
+
+    public func cancelWechatArticlesLogin(token: String) async throws -> WechatArticlesLoginStatus {
+        try await wechatArticlesLoginCall(path: "/api/v1/wechat-articles/login/browser", method: "DELETE", token: token)
+    }
+
+    private func wechatArticlesLoginCall(path: String, method: String, token: String) async throws -> WechatArticlesLoginStatus {
+        let response: DataEnvelope<WechatArticlesLoginStatusDTO> = try await sendWithoutBody(
+            endpoint: baseURL.appending(path: path), method: method, bearerToken: token
+        )
+        return response.data.toDomain()
+    }
+
+    public func searchWechatArticleAccounts(query: String, token: String) async throws -> [WechatArticleAccount] {
+        var components = URLComponents(url: baseURL.appending(path: "/api/v1/wechat-articles/accounts/search"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "query", value: query)]
+        let response: DataEnvelope<WechatArticleAccountsDTO> = try await sendWithoutBody(endpoint: components.url!, method: "GET", bearerToken: token)
+        return response.data.items.map { $0.toDomain() }
+    }
+
+    public func listWechatArticleAccounts(token: String) async throws -> [WechatArticleAccount] {
+        let response: DataEnvelope<WechatArticleAccountsDTO> = try await sendWithoutBody(
+            endpoint: baseURL.appending(path: "/api/v1/wechat-articles/accounts"), method: "GET", bearerToken: token
+        )
+        return response.data.items.map { $0.toDomain() }
+    }
+
+    public func collectWechatArticles(account: WechatArticleAccount, maxPages: Int, startPage: Int, token: String) async throws -> WechatArticleCollectResult {
+        let payload = WechatArticleCollectRequest(accountID: account.id, accountName: account.name, avatarURL: account.avatarURL, maxPages: maxPages, startPage: startPage)
+        let response: DataEnvelope<WechatArticleCollectDTO> = try await send(
+            endpoint: baseURL.appending(path: "/api/v1/wechat-articles/collect"), method: "POST", body: payload,
+            bearerToken: token, timeoutInterval: 600
+        )
+        return response.data.toDomain()
+    }
+
+    public func collectWechatArticlePage(account: WechatArticleAccount, page: Int, token: String) async throws -> WechatArticleCollectResult {
+        let payload = WechatArticleCollectRequest(
+            accountID: account.id,
+            accountName: account.name,
+            avatarURL: account.avatarURL,
+            maxPages: 1,
+            startPage: page
+        )
+        let response: DataEnvelope<WechatArticleCollectDTO> = try await send(
+            endpoint: baseURL.appending(path: "/api/v1/wechat-articles/collect-page"),
+            method: "POST",
+            body: payload,
+            bearerToken: token,
+            timeoutInterval: 240
+        )
+        return response.data.toDomain()
+    }
+
+    public func listWechatArticles(accountID: String?, query: String, token: String) async throws -> [WechatArticle] {
+        var components = URLComponents(url: baseURL.appending(path: "/api/v1/wechat-articles/articles"), resolvingAgainstBaseURL: false)!
+        var items = [URLQueryItem(name: "limit", value: "5000")]
+        if let accountID, !accountID.isEmpty { items.append(URLQueryItem(name: "account_id", value: accountID)) }
+        if !query.isEmpty { items.append(URLQueryItem(name: "query", value: query)) }
+        components.queryItems = items
+        let response: DataEnvelope<WechatArticlesDTO> = try await sendWithoutBody(endpoint: components.url!, method: "GET", bearerToken: token)
+        return response.data.items.map { $0.toDomain() }
+    }
+
+    public func exportWechatArticles(accountID: String?, articleIDs: [String], formats: [String], token: String) async throws -> DownloadedArtifact {
+        let endpoint = baseURL.appending(path: "/api/v1/wechat-articles/export")
+        try validateAuthenticatedTransport(endpoint: endpoint, bearerToken: token)
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        addLocalSecretHeader(to: &request)
+        request.httpBody = try encoder.encode(WechatArticleExportRequest(accountID: accountID, articleIDs: articleIDs, formats: formats))
+        let (temporaryURL, response) = try await session.download(for: request)
+        return try decodeDownloadedArtifact(id: "wechat-articles", temporaryURL: temporaryURL, response: response)
+    }
+
     public func scanYouTubeChannelMemberVideos(url: String, maxItems: Int, startIndex: Int, token: String) async throws -> YouTubeChannelMemberVideosScanResult {
         let endpoint = baseURL.appending(path: "/api/v1/youtube/channel/member-videos/scan")
         let payload = YouTubeChannelMemberVideosScanRequest(url: url, maxItems: maxItems, startIndex: startIndex)
@@ -295,6 +444,38 @@ public struct APIClient: Sendable, ClientAPI {
         }
         if (200..<300).contains(httpResponse.statusCode) {
             let envelope = try decoder.decode(DataEnvelope<YouTubeCookieStatusDTO>.self, from: data)
+            return envelope.data.toDomain()
+        }
+        if let errorEnvelope = try? decoder.decode(ErrorEnvelope.self, from: data) {
+            throw APIClientError.server(errorEnvelope.error.userMessage)
+        }
+        throw APIClientError.server("请求失败。")
+    }
+
+    private func uploadWechatChannelsCookieFile(
+        fileURL: URL,
+        token: String,
+        path: String
+    ) async throws -> WechatChannelsCookieStatus {
+        guard Self.isSecureUploadBaseURL(baseURL) else {
+            throw APIClientError.server("为保护登录 Cookie，云端上传必须使用 HTTPS。")
+        }
+        let endpoint = baseURL.appending(path: path)
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        addLocalSecretHeader(to: &request)
+        request.httpBody = try await Task.detached(priority: .utility) {
+            try Self.multipartBody(fileURL: fileURL, boundary: boundary)
+        }.value
+        let (data, response) = try await session.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw APIClientError.invalidResponse
+        }
+        if (200..<300).contains(httpResponse.statusCode) {
+            let envelope = try decoder.decode(DataEnvelope<WechatChannelsCookieStatusDTO>.self, from: data)
             return envelope.data.toDomain()
         }
         if let errorEnvelope = try? decoder.decode(ErrorEnvelope.self, from: data) {
@@ -589,6 +770,34 @@ private struct YouTubeChannelMemberVideosScanRequest: Encodable {
     }
 }
 
+private struct WechatArticleCollectRequest: Encodable {
+    let accountID: String
+    let accountName: String
+    let avatarURL: String?
+    let maxPages: Int
+    let startPage: Int
+
+    enum CodingKeys: String, CodingKey {
+        case accountID = "account_id"
+        case accountName = "account_name"
+        case avatarURL = "avatar_url"
+        case maxPages = "max_pages"
+        case startPage = "start_page"
+    }
+}
+
+private struct WechatArticleExportRequest: Encodable {
+    let accountID: String?
+    let articleIDs: [String]
+    let formats: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case accountID = "account_id"
+        case articleIDs = "article_ids"
+        case formats
+    }
+}
+
 private struct UpdateJobPriorityRequest: Encodable {
     let priority: Int
 }
@@ -721,6 +930,93 @@ private struct YouTubeCookieStatusDTO: Decodable {
     func toDomain() -> YouTubeCookieStatus {
         YouTubeCookieStatus(isConfigured: isConfigured, fileSize: fileSize, updatedAt: updatedAt)
     }
+}
+
+private struct WechatChannelsCookieStatusDTO: Decodable {
+    let isConfigured: Bool
+    let fileSize: Int?
+    let updatedAt: Date?
+
+    private enum CodingKeys: String, CodingKey {
+        case isConfigured = "is_configured"
+        case fileSize = "file_size"
+        case updatedAt = "updated_at"
+    }
+
+    func toDomain() -> WechatChannelsCookieStatus {
+        WechatChannelsCookieStatus(isConfigured: isConfigured, fileSize: fileSize, updatedAt: updatedAt)
+    }
+}
+
+private struct WechatChannelsBrowserLoginStatusDTO: Decodable {
+    let isOpen: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case isOpen = "is_open"
+    }
+
+    func toDomain() -> WechatChannelsBrowserLoginStatus {
+        WechatChannelsBrowserLoginStatus(isOpen: isOpen)
+    }
+}
+
+private struct WechatArticlesLoginStatusDTO: Decodable {
+    let isOpen: Bool
+    let isConfigured: Bool
+    enum CodingKeys: String, CodingKey { case isOpen = "is_open"; case isConfigured = "is_configured" }
+    func toDomain() -> WechatArticlesLoginStatus { WechatArticlesLoginStatus(isOpen: isOpen, isConfigured: isConfigured) }
+}
+
+private struct WechatArticleAccountsDTO: Decodable { let items: [WechatArticleAccountDTO] }
+private struct WechatArticleAccountDTO: Decodable {
+    let id: String
+    let name: String
+    let avatarURL: String?
+    let description: String?
+    let articleCount: Int
+    enum CodingKeys: String, CodingKey { case id, name, description; case avatarURL = "avatar_url"; case articleCount = "article_count" }
+    func toDomain() -> WechatArticleAccount { WechatArticleAccount(id: id, name: name, avatarURL: avatarURL, description: description, articleCount: articleCount) }
+}
+
+private struct WechatArticlesDTO: Decodable { let items: [WechatArticleDTO] }
+private struct WechatArticleDTO: Decodable {
+    let id: String
+    let accountID: String
+    let accountName: String
+    let title: String
+    let url: String
+    let coverURL: String?
+    let publishedAt: Int?
+    let hasContent: Bool
+    enum CodingKeys: String, CodingKey {
+        case id, title, url
+        case accountID = "account_id"
+        case accountName = "account_name"
+        case coverURL = "cover_url"
+        case publishedAt = "published_at"
+        case hasContent = "has_content"
+    }
+    func toDomain() -> WechatArticle { WechatArticle(id: id, accountID: accountID, accountName: accountName, title: title, url: url, coverURL: coverURL, publishedAt: publishedAt, hasContent: hasContent) }
+}
+
+private struct WechatArticleCollectDTO: Decodable {
+    let accountID: String
+    let accountName: String
+    let scannedPages: Int
+    let discoveredCount: Int
+    let storedCount: Int
+    let reachedEnd: Bool
+    let source: String?
+    enum CodingKeys: String, CodingKey {
+        case accountID = "account_id"
+        case accountName = "account_name"
+        case scannedPages = "scanned_pages"
+        case discoveredCount = "discovered_count"
+        case storedCount = "stored_count"
+        case reachedEnd = "reached_end"
+        case source
+    }
+    func toDomain() -> WechatArticleCollectResult { WechatArticleCollectResult(accountID: accountID, accountName: accountName, scannedPages: scannedPages, discoveredCount: discoveredCount, storedCount: storedCount, reachedEnd: reachedEnd, source: source ?? "official") }
 }
 
 private struct YouTubeChannelMemberVideosScanDTO: Decodable {

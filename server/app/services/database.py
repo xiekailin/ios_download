@@ -101,6 +101,28 @@ class Database:
                     created_at TEXT NOT NULL,
                     FOREIGN KEY(job_id) REFERENCES jobs(id)
                 );
+
+                CREATE TABLE IF NOT EXISTS wechat_article_accounts (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    avatar_url TEXT,
+                    description TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS wechat_articles (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    account_name TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    url TEXT NOT NULL UNIQUE,
+                    cover_url TEXT,
+                    published_at INTEGER,
+                    content_html TEXT,
+                    collected_at TEXT NOT NULL,
+                    FOREIGN KEY(account_id) REFERENCES wechat_article_accounts(id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_wechat_articles_account_time
+                ON wechat_articles (account_id, published_at DESC);
                 """
             )
             self._ensure_jobs_schema(conn)

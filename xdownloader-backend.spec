@@ -1,12 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from PyInstaller.utils.hooks import collect_all
+
+playwright_datas, playwright_binaries, playwright_hiddenimports = collect_all('playwright')
 
 a = Analysis(
     ['/Users/xiekailin/Downloads/AI脚本/ios_download_x/server/backend_entry.py'],
     pathex=[],
-    binaries=[],
-    datas=[],
-    hiddenimports=[],
+    binaries=playwright_binaries,
+    datas=playwright_datas,
+    hiddenimports=playwright_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

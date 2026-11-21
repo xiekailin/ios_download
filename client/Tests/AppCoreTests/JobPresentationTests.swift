@@ -81,6 +81,16 @@ private func makePresentationJob(
     #expect(job.failureRecoveryAdvice?.secondaryAction == .inspectLogs)
 }
 
+@Test func failedJobRecoveryAdviceClassifiesXMissingVideoAsLogin() {
+    let job = makePresentationJob(
+        status: .failed,
+        errorMessage: "[twitter] 2097447531609240056: No video could be found in this tweet"
+    )
+
+    #expect(job.failureRecoveryAdvice?.title == "需要登录验证")
+    #expect(job.failureRecoveryAdvice?.action == .uploadCookiesAndRetry)
+}
+
 @Test func failedJobRecoveryAdviceClassifiesDiskSpace() {
     let job = makePresentationJob(status: .failed, errorMessage: "No space left on device")
 
@@ -161,6 +171,20 @@ private func makePresentationJob(
     let overview = JobQueueOverview(jobs: [job])
 
     #expect(overview.platformSummaries.first?.title == "media.example.com")
+}
+
+@Test func jobQueueOverviewNamesSpecializedChineseVideoPlatforms() {
+    let jobs = [
+        makePresentationJob(id: "wechat", status: .queued, sourceURL: "https://mp.weixin.qq.com/s/demo", provider: "specialized-page"),
+        makePresentationJob(id: "wechat-channels", status: .queued, sourceURL: "https://weixin.qq.com/sph/AJseS1Gmt", provider: "wechat-channels"),
+        makePresentationJob(id: "qstheory", status: .queued, sourceURL: "https://www.qstheory.cn/video/demo.htm", provider: "specialized-page"),
+        makePresentationJob(id: "cctv", status: .queued, sourceURL: "https://tv.cctv.com/video/demo.shtml", provider: "specialized-page"),
+        makePresentationJob(id: "cntv", status: .queued, sourceURL: "https://dslm.12371.cn/video/demo.shtml", provider: "specialized-page"),
+    ]
+
+    let overview = JobQueueOverview(jobs: jobs)
+
+    #expect(Set(overview.platformSummaries.map(\.title)) == Set(["微信", "微信视频号", "求是网", "央视网", "共产党员网"]))
 }
 
 @Test func artifactMediaDetailsTextFormatsAvailableFields() {

@@ -168,6 +168,8 @@ struct XDownloaderMacApp: App {
     @State private var isClearHistoryConfirmationPresented = false
     @State private var isCreatePanelPresented = false
     @State private var isYouTubeChannelScanPanelPresented = false
+    @State private var isWechatChannelsLoginPresented = false
+    @State private var isWechatArticlesPresented = false
     @State private var isEpubPDFConverterPresented = false
     @State private var jobSearchText = ""
     @State private var selectedMaterialFilter: MaterialLibraryFilter = .all
@@ -232,6 +234,15 @@ struct XDownloaderMacApp: App {
             return selectedJob
         }
         return store.jobs.first
+    }
+
+    private var draftIsWechatChannelsURL: Bool {
+        let rawValue = store.draftURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = AppController.isValidSupportedSourceURL(rawValue)
+            ? rawValue
+            : (ClipboardURLExtractor.firstSupportedURL(in: rawValue) ?? "")
+        guard let host = URL(string: candidate)?.host?.lowercased() else { return false }
+        return host == "weixin.qq.com" || host == "channels.weixin.qq.com"
     }
 
     private var visibleSelectedJob: Job? {
@@ -421,6 +432,29 @@ struct XDownloaderMacApp: App {
     private func startApp() async {
         await ensureBackendConnection(reportsErrors: true)
         await controller.start(store: store)
+        _ = await controller.refreshWechatChannelsCookieStatus(store: store)
+    }
+
+    private func startWechatChannelsLogin() async -> Bool {
+        let status = await controller.startWechatChannelsBrowserLogin(store: store)
+        return status?.isOpen == true
+    }
+
+    private func saveWechatChannelsLogin() async -> String? {
+        let status = await controller.saveWechatChannelsBrowserLogin(store: store)
+        if status?.isConfigured == true {
+            return nil
+        }
+        return store.errorMessage ?? "尚未检测到登录，请在 Chromium 中完成登录后再试。"
+    }
+
+    private func cancelWechatChannelsLogin() async {
+        _ = await controller.cancelWechatChannelsBrowserLogin(store: store)
+    }
+
+    private func clearWechatChannelsLogin() async -> Bool {
+        let status = await controller.deleteWechatChannelsCookies(store: store)
+        return status?.isConfigured == false
     }
 
     private func ensureBackendConnection(reportsErrors: Bool) async {
@@ -1670,6 +1704,19 @@ struct XDownloaderMacApp: App {
                     .foregroundStyle(.red)
             }
 
+            if draftIsWechatChannelsURL, store.wechatChannelsCookieStatus?.isConfigured != true {
+                HStack(spacing: 10) {
+                    Label("首次下载视频号需要先登录一次元宝。", systemImage: "key.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("去登录") {
+                        isWechatChannelsLoginPresented = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+
             HStack {
                 Spacer()
                 Button("关闭") {
@@ -2195,6 +2242,27 @@ struct XDownloaderMacApp: App {
                     }
                     .accessibilityLabel("EPUB 转 PDF")
 
+                    Button {
+                        isWechatArticlesPresented = true
+                    } label: {
+                        Label("公众号文章归档", systemImage: "doc.text.magnifyingglass")
+                            .labelStyle(.iconOnly)
+                    }
+                    .accessibilityLabel("公众号文章归档")
+                    .disabled(store.backendHealthStatus == .unhealthy)
+
+                    Button {
+                        isWechatChannelsLoginPresented = true
+                    } label: {
+                        Label(
+                            store.wechatChannelsCookieStatus?.isConfigured == true ? "视频号已登录" : "视频号登录",
+                            systemImage: store.wechatChannelsCookieStatus?.isConfigured == true ? "key.fill" : "key"
+                        )
+                        .labelStyle(.iconOnly)
+                    }
+                    .accessibilityLabel(store.wechatChannelsCookieStatus?.isConfigured == true ? "视频号已登录" : "视频号登录")
+                    .disabled(store.backendHealthStatus == .unhealthy)
+
                     SettingsLink {
                         Label("设置", systemImage: "gearshape")
                             .labelStyle(.iconOnly)
@@ -2252,6 +2320,18 @@ struct XDownloaderMacApp: App {
             }
             .sheet(isPresented: $isYouTubeChannelScanPanelPresented) {
                 youtubeChannelScanPanel()
+            }
+            .sheet(isPresented: $isWechatChannelsLoginPresented) {
+                WechatChannelsLoginPanel(
+                    isConfigured: store.wechatChannelsCookieStatus?.isConfigured == true,
+                    startLogin: startWechatChannelsLogin,
+                    saveLogin: saveWechatChannelsLogin,
+                    clearLogin: clearWechatChannelsLogin,
+                    cancelLogin: cancelWechatChannelsLogin
+                )
+            }
+            .sheet(isPresented: $isWechatArticlesPresented) {
+                WechatArticlesArchivePanel(store: store, controller: controller)
             }
             .sheet(isPresented: $isEpubPDFConverterPresented) {
                 EpubPDFConverterPanel()
@@ -2520,6 +2600,544 @@ private struct MacDownloadPerformanceSettingsView: View {
         String(format: "%02d:00", value)
     }
 }
+
+private struct WechatChannelsLoginPanel: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var isWorking = false
+    @State private var isBrowserOpen = false
+    @State private var statusMessage: String?
+
+    let isConfigured: Bool
+    let startLogin: () async -> Bool
+    let saveLogin: () async -> String?
+    let clearLogin: () async -> Bool
+    let cancelLogin: () async -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("视频号登录", systemImage: "play.rectangle.on.rectangle")
+                    .font(.title3.weight(.semibold))
+                Spacer()
+                Label(isConfigured ? "已保存" : "未保存", systemImage: isConfigured ? "checkmark.circle.fill" : "circle")
+                    .font(.caption)
+                    .foregroundStyle(isConfigured ? .green : .secondary)
+            }
+
+            Text("点击下方按钮后会打开独立的 Chromium 登录窗口。请在那个窗口完成元宝登录，再回到这里保存。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 16) {
+                Label(
+                    isBrowserOpen ? "Chromium 登录窗口已打开" : "尚未打开登录窗口",
+                    systemImage: isBrowserOpen ? "checkmark.circle.fill" : "safari"
+                )
+                .font(.headline)
+                .foregroundStyle(isBrowserOpen ? .green : .secondary)
+
+                Text("1. 打开登录窗口\n2. 使用微信扫码或手机号完成登录\n3. 确认元宝首页已经显示你的账号\n4. 回到这里点击“我已登录，保存”")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+
+                Button(isBrowserOpen ? "重新显示登录窗口" : "打开 Chromium 登录窗口", action: openLoginBrowser)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isWorking)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MacNativeStyle.insetBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(MacNativeStyle.border, lineWidth: 1))
+
+            HStack(spacing: 10) {
+                if let statusMessage {
+                    Text(statusMessage)
+                        .font(.footnote)
+                        .foregroundStyle(statusMessage.contains("成功") ? .green : .secondary)
+                }
+                Spacer()
+                if isConfigured {
+                    Button("清除已保存状态", role: .destructive, action: clearSavedLogin)
+                        .disabled(isWorking)
+                }
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(isWorking)
+                Button(action: captureAndSaveLogin) {
+                    if isWorking {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text("我已登录，保存")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isWorking || !isBrowserOpen)
+            }
+        }
+        .padding(20)
+        .frame(width: 620)
+        .task {
+            if !isConfigured {
+                openLoginBrowser()
+            }
+        }
+        .onDisappear {
+            Task { await cancelLogin() }
+        }
+    }
+
+    private func openLoginBrowser() {
+        guard !isWorking else { return }
+        isWorking = true
+        statusMessage = "正在打开 Chromium…"
+        Task { @MainActor in
+            let opened = await startLogin()
+            isBrowserOpen = opened
+            statusMessage = opened ? "登录窗口已打开，请在那里完成登录。" : "未能打开登录窗口，请稍后重试。"
+            isWorking = false
+        }
+    }
+
+    private func captureAndSaveLogin() {
+        guard !isWorking else { return }
+        isWorking = true
+        statusMessage = "正在确认登录并保存…"
+        Task { @MainActor in
+            let failureMessage = await saveLogin()
+            statusMessage = failureMessage ?? "登录状态保存成功，现在可以粘贴视频号链接。"
+            if failureMessage == nil {
+                isBrowserOpen = false
+            }
+            isWorking = false
+        }
+    }
+
+    private func clearSavedLogin() {
+        guard !isWorking else { return }
+        isWorking = true
+        Task { @MainActor in
+            let cleared = await clearLogin()
+            statusMessage = cleared ? "已清除保存的视频号登录状态。" : "清除失败，请稍后重试。"
+            isWorking = false
+        }
+    }
+}
+
+private struct WechatArticlesArchivePanel: View {
+    @Environment(\.dismiss) private var dismiss
+    let store: JobStore
+    let controller: AppController
+
+    @State private var loginStatus = WechatArticlesLoginStatus(isOpen: false, isConfigured: false)
+    @State private var searchText = ""
+    @State private var searchResults: [WechatArticleAccount] = []
+    @State private var savedAccounts: [WechatArticleAccount] = []
+    @State private var selectedAccount: WechatArticleAccount?
+    @State private var articles: [WechatArticle] = []
+    @State private var selectedArticleIDs: Set<String> = []
+    @State private var articleSearch = ""
+    @State private var maxPages = 20
+    @State private var startPage = 0
+    @State private var selectedFormats: Set<String> = ["html", "md", "docx", "pdf", "csv", "json"]
+    @State private var isWorking = false
+    @State private var collectionTask: Task<Void, Never>?
+    @State private var message: String?
+
+    private var visibleArticles: [WechatArticle] {
+        let query = articleSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return articles }
+        return articles.filter { $0.title.lowercased().contains(query) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("公众号文章归档", systemImage: "doc.text.magnifyingglass")
+                    .font(.title2.bold())
+                Spacer()
+                Label(loginStatus.isConfigured ? "后台已登录" : "需要登录", systemImage: loginStatus.isConfigured ? "checkmark.circle.fill" : "person.badge.key")
+                    .foregroundStyle(loginStatus.isConfigured ? .green : .orange)
+                Button("关闭") { dismiss() }
+            }
+            .padding(18)
+
+            Divider()
+
+            HSplitView {
+                accountColumn
+                    .frame(minWidth: 300, idealWidth: 340, maxWidth: 400)
+                articleColumn
+                    .frame(minWidth: 560)
+            }
+        }
+        .frame(width: 980, height: 700)
+        .task { await refreshAll() }
+        .onDisappear {
+            collectionTask?.cancel()
+            if loginStatus.isOpen {
+                Task { _ = await controller.cancelWechatArticlesLogin(store: store) }
+            }
+        }
+    }
+
+    private var accountColumn: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            GroupBox("第一步：公众号后台授权") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("用运营者微信扫码登录 mp.weixin.qq.com。状态只保存在本机。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Button(loginStatus.isOpen ? "登录窗口已打开" : "打开扫码登录") { openLogin() }
+                            .disabled(isWorking)
+                        Button("我已登录，保存") { saveLogin() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(isWorking || !loginStatus.isOpen)
+                        if loginStatus.isConfigured {
+                            Button("清除", role: .destructive) { clearLogin() }
+                                .disabled(isWorking)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            GroupBox("第二步：搜索公众号") {
+                VStack(spacing: 10) {
+                    HStack {
+                        TextField("输入公众号名称", text: $searchText)
+                            .onSubmit { searchAccounts() }
+                        Button("搜索") { searchAccounts() }
+                            .disabled(isWorking || !loginStatus.isConfigured || searchText.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                    if searchResults.isEmpty {
+                        Text(loginStatus.isConfigured ? "输入名称后搜索并选择公众号。" : "请先完成后台登录。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        ForEach(searchResults) { account in
+                            accountRow(account, actionTitle: "选择") {
+                                selectedAccount = account
+                                startPage = 0
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            GroupBox("已归档公众号") {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(savedAccounts) { account in
+                            accountRow(account, actionTitle: account.id == selectedAccount?.id ? "已选" : "打开") {
+                                selectedAccount = account
+                                startPage = 0
+                                loadArticles(account)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: .infinity)
+            }
+        }
+        .padding(16)
+    }
+
+    private func accountRow(_ account: WechatArticleAccount, actionTitle: String, action: @escaping () -> Void) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(account.name).fontWeight(.medium)
+                if account.articleCount > 0 {
+                    Text("已归档 \(account.articleCount) 篇").font(.caption).foregroundStyle(.secondary)
+                } else if let description = account.description, !description.isEmpty {
+                    Text(description).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer()
+            Button(actionTitle, action: action).disabled(isWorking)
+        }
+    }
+
+    private var articleColumn: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            GroupBox("第三步：采集历史文章") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text(selectedAccount?.name ?? "尚未选择公众号").font(.headline)
+                        Spacer()
+                        Stepper("从第 \(startPage + 1) 页", value: $startPage, in: 0...999)
+                            .fixedSize()
+                        Picker("本次", selection: $maxPages) {
+                            Text("20 页").tag(20)
+                            Text("50 页").tag(50)
+                            Text("100 页").tag(100)
+                        }
+                        .frame(width: 130)
+                        Button(startPage == 0 ? "开始采集" : "继续采集") { collectSelectedAccount() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(isWorking || !loginStatus.isConfigured || selectedAccount == nil)
+                        if collectionTask != nil {
+                            Button("停止") { collectionTask?.cancel() }
+                        }
+                    }
+                    Text("只读取标题列表，每完成一页就立即展示；正文会在导出时按需下载。会自动去重并在没有更多文章时停止。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(.vertical, 4)
+            }
+
+            HStack {
+                HStack(spacing: 7) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("搜索文章标题", text: $articleSearch)
+                        .textFieldStyle(.plain)
+                    if !articleSearch.isEmpty {
+                        Button {
+                            articleSearch = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("清除搜索")
+                    }
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 30)
+                .background(MacNativeStyle.insetBackground, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(MacNativeStyle.border, lineWidth: 1))
+                Text(articleSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                     ? "\(articles.count) 篇"
+                     : "\(visibleArticles.count) / \(articles.count) 篇")
+                    .foregroundStyle(.secondary)
+                Button("全选") { selectedArticleIDs = Set(visibleArticles.map(\.id)) }
+                Button("清空") { selectedArticleIDs.removeAll() }
+            }
+
+            List(visibleArticles, selection: $selectedArticleIDs) { article in
+                HStack(spacing: 10) {
+                    Toggle("", isOn: Binding(
+                        get: { selectedArticleIDs.contains(article.id) },
+                        set: { checked in
+                            if checked { selectedArticleIDs.insert(article.id) } else { selectedArticleIDs.remove(article.id) }
+                        }
+                    )).labelsHidden()
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(article.title).lineLimit(2)
+                        HStack {
+                            Text(article.accountName)
+                            if let time = article.publishedAt {
+                                Text(Date(timeIntervalSince1970: TimeInterval(time)), style: .date)
+                            }
+                            if article.hasContent { Text("正文已缓存") }
+                        }.font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        if let url = URL(string: article.url) { NSWorkspace.shared.open(url) }
+                    } label: { Image(systemName: "safari") }
+                        .buttonStyle(.borderless)
+                        .help("打开原文")
+                }
+                .tag(article.id)
+            }
+            .overlay {
+                if articles.isEmpty {
+                    ContentUnavailableView("还没有文章", systemImage: "doc.text", description: Text("选择公众号后开始采集历史文章。"))
+                }
+            }
+
+            HStack {
+                ForEach([("HTML", "html"), ("Markdown", "md"), ("Word", "docx"), ("PDF", "pdf"), ("CSV", "csv"), ("JSON", "json")], id: \.1) { label, value in
+                    Toggle(label, isOn: Binding(
+                        get: { selectedFormats.contains(value) },
+                        set: { checked in
+                            if checked {
+                                selectedFormats.insert(value)
+                            } else {
+                                selectedFormats.remove(value)
+                            }
+                        }
+                    ))
+                    .toggleStyle(.checkbox)
+                }
+                Spacer()
+                if isWorking { ProgressView().controlSize(.small) }
+                Button(selectedArticleIDs.isEmpty ? "导出该公众号全部文章" : "导出已选 \(selectedArticleIDs.count) 篇") { exportArticles() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isWorking || articles.isEmpty || selectedFormats.isEmpty)
+            }
+
+            if let message {
+                Text(message).font(.footnote).foregroundStyle(message.contains("失败") ? .red : .secondary)
+            }
+        }
+        .padding(16)
+    }
+
+    private func refreshAll() async {
+        isWorking = true
+        defer { isWorking = false }
+        if let status = await controller.wechatArticlesLoginStatus(store: store) { loginStatus = status }
+        if let accounts = await controller.listWechatArticleAccounts(store: store) {
+            savedAccounts = accounts
+            if selectedAccount == nil, let first = accounts.first {
+                selectedAccount = first
+                if let items = await controller.listWechatArticles(accountID: first.id, store: store) { articles = items }
+            }
+        }
+    }
+
+    private func openLogin() {
+        isWorking = true
+        message = "正在打开公众号后台登录窗口…"
+        Task { @MainActor in
+            if let status = await controller.startWechatArticlesLogin(store: store) {
+                loginStatus = status
+                message = "请在 Chromium 中扫码并确认登录，然后回到这里点击保存。"
+            }
+            isWorking = false
+        }
+    }
+
+    private func saveLogin() {
+        isWorking = true
+        Task { @MainActor in
+            if let status = await controller.saveWechatArticlesLogin(store: store) {
+                loginStatus = status
+                message = "公众号后台登录状态保存成功。"
+            }
+            isWorking = false
+        }
+    }
+
+    private func clearLogin() {
+        isWorking = true
+        Task { @MainActor in
+            if let status = await controller.deleteWechatArticlesLogin(store: store) {
+                loginStatus = status
+                message = "已清除公众号后台登录状态。"
+            }
+            isWorking = false
+        }
+    }
+
+    private func searchAccounts() {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        isWorking = true
+        message = "正在搜索公众号…"
+        Task { @MainActor in
+            if let results = await controller.searchWechatArticleAccounts(query: query, store: store) {
+                searchResults = results
+                message = results.isEmpty ? "没有找到公众号，请检查名称后重试。" : "找到 \(results.count) 个公众号，请选择正确的一个。"
+            }
+            isWorking = false
+        }
+    }
+
+    private func collectSelectedAccount() {
+        guard let account = selectedAccount else { return }
+        isWorking = true
+        let firstPage = startPage
+        let requestedPages = maxPages
+        message = "正在读取第 \(firstPage + 1) 页标题…"
+        collectionTask = Task { @MainActor in
+            var discovered = 0
+            var completedPages = 0
+            var reachedEnd = false
+            var usedPublicIndex = false
+            for page in firstPage..<(firstPage + requestedPages) {
+                guard !Task.isCancelled else { break }
+                message = "正在读取第 \(page + 1) 页标题；已发现 \(discovered) 篇…"
+                guard let result = await controller.collectWechatArticlePage(account: account, page: page, store: store) else {
+                    message = store.errorMessage ?? "第 \(page + 1) 页读取失败，请稍后从该页继续。"
+                    break
+                }
+                completedPages += 1
+                discovered += result.discoveredCount
+                usedPublicIndex = usedPublicIndex || result.source == "public_index"
+                startPage = page + 1
+                if let items = await controller.listWechatArticles(accountID: account.id, store: store) {
+                    articles = items
+                }
+                let sourceNote = usedPublicIndex ? "（微信接口受限，已自动切换公开索引）" : ""
+                message = "已读 \(completedPages) 页，发现 \(discovered) 篇标题，本地共有 \(result.storedCount) 篇。\(sourceNote)"
+                if result.reachedEnd {
+                    reachedEnd = true
+                    break
+                }
+                if page + 1 < firstPage + requestedPages {
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
+            if Task.isCancelled {
+                message = "已停止；进度已保存，可从第 \(startPage + 1) 页继续。"
+            } else if reachedEnd {
+                let sourceNote = usedPublicIndex ? "；来源为公开索引，原文链接均已验证为微信链接" : ""
+                message = "已到历史末尾：本次发现 \(discovered) 篇标题\(sourceNote)。"
+            } else if completedPages == requestedPages {
+                let sourceNote = usedPublicIndex ? "；微信接口受限，本批已自动使用公开索引" : ""
+                message = "本批完成：读取 \(completedPages) 页，发现 \(discovered) 篇标题\(sourceNote)。"
+            }
+            if let accounts = await controller.listWechatArticleAccounts(store: store) { savedAccounts = accounts }
+            collectionTask = nil
+            isWorking = false
+        }
+    }
+
+    private func loadArticles(_ account: WechatArticleAccount) {
+        isWorking = true
+        Task { @MainActor in
+            if let items = await controller.listWechatArticles(accountID: account.id, store: store) {
+                articles = items
+                selectedArticleIDs.removeAll()
+            }
+            isWorking = false
+        }
+    }
+
+    private func exportArticles() {
+        isWorking = true
+        message = "正在抓取正文并生成文件；文章较多时需要几分钟…"
+        let ids = Array(selectedArticleIDs)
+        Task { @MainActor in
+            if let downloaded = await controller.exportWechatArticles(
+                accountID: selectedAccount?.id,
+                articleIDs: ids,
+                formats: Array(selectedFormats),
+                store: store
+            ) {
+                let panel = NSSavePanel()
+                panel.nameFieldStringValue = downloaded.fileName
+                let extensionName = (downloaded.fileName as NSString).pathExtension
+                panel.allowedContentTypes = [UTType(filenameExtension: extensionName) ?? .data]
+                if panel.runModal() == .OK, let destination = panel.url {
+                    do {
+                        if FileManager.default.fileExists(atPath: destination.path) {
+                            try FileManager.default.removeItem(at: destination)
+                        }
+                        try FileManager.default.copyItem(at: downloaded.temporaryURL, to: destination)
+                        message = "导出成功：\(destination.lastPathComponent)"
+                    } catch {
+                        message = "导出失败：\(error.localizedDescription)"
+                    }
+                } else {
+                    message = "已取消保存。"
+                }
+                try? FileManager.default.removeItem(at: downloaded.temporaryURL)
+            } else {
+                message = store.errorMessage ?? "导出失败，请稍后重试。"
+            }
+            isWorking = false
+        }
+    }
+}
+
 private enum EpubPDFConversionOutcome: Sendable {
     case success(EpubPDFConversionResult)
     case split(EpubSplitConversionResult)

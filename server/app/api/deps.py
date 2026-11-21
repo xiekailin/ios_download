@@ -6,15 +6,21 @@ from fastapi import Depends, Header, Request
 from app.core.config import Settings
 from app.core.errors import AuthenticationError
 from app.domain.models import Device
+from app.extractors.douyin_browser_provider import DouyinBrowserProvider
 from app.extractors.selector import ProviderSelector
 from app.extractors.x_provider import XProvider
 from app.extractors.ytdlp_provider import YtDlpProvider
+from app.extractors.specialized_page_provider import SpecializedPageProvider
+from app.extractors.wechat_channels_provider import WechatChannelsProvider
 from app.services.artifacts import ArtifactService
 from app.services.database import Database
 from app.services.devices import DeviceService, RegisterRateLimiter
 from app.services.jobs import BackgroundJobRunner, JobService
 from app.services.repositories import ArtifactRepository, DeviceRepository, JobEventRepository, JobRepository, RegisterAttemptRepository
 from app.services.youtube_channel_scan import YouTubeChannelScanService
+from app.services.wechat_channels_browser_login import WechatChannelsBrowserLoginService
+from app.services.wechat_articles import WechatArticleCollector, WechatArticleExporter, WechatArticleRepository
+from app.services.wechat_articles_browser_login import WechatArticlesBrowserLoginService
 from app.domain.models import JobType
 from app.workers.audio_separation_job_worker import AudioSeparationJobWorker
 from app.workers.download_job_worker import DownloadJobWorker
@@ -46,8 +52,15 @@ class AppContainer:
     job_service: JobService
     artifact_service: ArtifactService
     youtube_channel_scan_service: YouTubeChannelScanService
+    wechat_channels_browser_login_service: WechatChannelsBrowserLoginService
+    wechat_articles_browser_login_service: WechatArticlesBrowserLoginService
+    wechat_article_collector: WechatArticleCollector
+    wechat_article_repository: WechatArticleRepository
+    wechat_article_exporter: WechatArticleExporter
 
     def close(self) -> None:
+        self.wechat_channels_browser_login_service.close()
+        self.wechat_articles_browser_login_service.close()
         self.job_service.close()
 
 
@@ -61,7 +74,16 @@ def build_container() -> AppContainer:
     job_repository = JobRepository(database)
     artifact_repository = ArtifactRepository(database)
     job_event_repository = JobEventRepository(database)
-    selector = ProviderSelector([XProvider(), YtDlpProvider(settings)])
+    selector = ProviderSelector(
+        [
+            XProvider(),
+            WechatChannelsProvider(settings),
+            SpecializedPageProvider(settings),
+            YtDlpProvider(settings),
+            # yt-dlp 被抖音风控拦截时的回退：selector 会在 yt-dlp 失败后继续尝试下一个 provider。
+            DouyinBrowserProvider(settings),
+        ]
+    )
     download_worker = DownloadJobWorker(
         settings=settings,
         jobs=job_repository,
@@ -89,6 +111,8 @@ def build_container() -> AppContainer:
         settings,
         selector,
     )
+    wechat_article_repository = WechatArticleRepository(database)
+    wechat_article_collector = WechatArticleCollector(settings)
     container = AppContainer(
         settings=settings,
         database=database,
@@ -105,6 +129,11 @@ def build_container() -> AppContainer:
             artifacts=artifact_repository,
             local_artifact_path=job_service.safe_local_artifact_path,
         ),
+        wechat_channels_browser_login_service=WechatChannelsBrowserLoginService(settings),
+        wechat_articles_browser_login_service=WechatArticlesBrowserLoginService(settings),
+        wechat_article_collector=wechat_article_collector,
+        wechat_article_repository=wechat_article_repository,
+        wechat_article_exporter=WechatArticleExporter(settings, wechat_article_repository, wechat_article_collector),
     )
     job_service.recover_interrupted_jobs()
     return container

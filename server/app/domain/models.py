@@ -27,6 +27,7 @@ class JobStatus(StrEnum):
 class DeliveryMode(StrEnum):
     DIRECT = "direct"
     DELEGATE_YTDLP = "delegate_ytdlp"
+    DELEGATE_CNTV_CAPTURE = "delegate_cntv_capture"
 
 
 class JobType(StrEnum):
@@ -122,3 +123,6 @@ class ExtractedMedia:
     webpage_url: str = ""
     file_extension: str = "mp4"
     delivery_mode: DeliveryMode = DeliveryMode.DIRECT
+    request_headers: tuple[tuple[str, str], ...] = ()
+    media_id: str | None = None
+    duration_seconds: float | None = None

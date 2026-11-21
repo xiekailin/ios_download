@@ -21,6 +21,7 @@ from app.core.ytdlp_errors import is_ytdlp_login_required, ytdlp_safe_error_text
 from app.domain.models import DeliveryMode, JobStatus, JobType
 from app.extractors.selector import ProviderSelector
 from app.services.media_downloader import MediaDownloader
+from app.services.cntv_capture import CntvCaptureDownloader
 from app.services.repositories import ArtifactRepository, JobRepository
 from app.services.url_tools import detect_source_platform, normalize_extraction_source_url
 
@@ -33,19 +34,20 @@ _YTDLP_ETA_RE = re.compile(r"ETA\s+(?P<eta>[0-9:]+)")
 _YTDLP_DOWNLOADED_RE = re.compile(r"^\[download\]\s+(?P<size>[0-9.]+(?:[KMGTPE]?i?B|B))(?=\s+at|\s*$)")
 _ARTIFACT_INVALID_CHARS_RE = re.compile(r"[\x00-\x1f\\/:*?\"<>|]+")
 _ARTIFACT_WHITESPACE_RE = re.compile(r"\s+")
-_ARTIFACT_CREATOR_PREFIX_RE = re.compile(r"^@+")
 _BEST_MP4_FORMAT_SELECTOR = "bestvideo*[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo*+bestaudio/best"
 _FAST_MP4_FORMAT_SELECTOR = "best[ext=mp4]/bestvideo*[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
 _COMPATIBLE_FORMAT_SELECTOR = "best/bestvideo*+bestaudio/bestaudio/best"
 _ARIA2C_DEFAULT_DOWNLOADER_ARGS = "aria2c:-x 8 -s 8 -k 1M"
 _ALLOWED_ARTIFACT_EXTENSIONS = frozenset({"mp4", "mov", "webm", "m4a", "mp3", "jpg", "jpeg", "png", "webp", "gif"})
-_VIDEO_ARTIFACT_EXTENSIONS = frozenset({"mp4", "mov", "webm", "m4v"})
 _PROGRESS_UPDATE_INTERVAL_SECONDS = 0.5
+# 外部下载器（aria2c）不输出 yt-dlp 格式的进度行，改为轮询落盘文件大小来推算进度与速度。
+_PARTIAL_POLL_INTERVAL_SECONDS = 1.0
 _MAX_DELEGATE_STDERR_LINES = 200
 _DELEGATE_DOWNLOAD_RETRY_COUNT = 3
 _DELEGATE_RETRYABLE_ERROR_MARKERS = (
     "timed out",
     "timeout",
+    "http error 416",
     "http error 429",
     "http error 500",
     "http error 502",
@@ -101,6 +103,7 @@ class DownloadJobWorker:
         artifacts: ArtifactRepository,
         selector: ProviderSelector,
         downloader: MediaDownloader | None = None,
+        cntv_capture: CntvCaptureDownloader | None = None,
     ) -> None:
         self._settings = settings
         self._jobs = jobs
@@ -112,6 +115,7 @@ class DownloadJobWorker:
             segment_min_bytes=self._settings.direct_download_segment_min_bytes,
             segment_size_bytes=self._settings.direct_download_segment_size,
         )
+        self._cntv_capture = cntv_capture or CntvCaptureDownloader(ffmpeg_binary=self._settings.ffmpeg_binary)
 
     def run(self, job_id: str) -> None:
         job = self._jobs.get(job_id)
@@ -179,6 +183,20 @@ class DownloadJobWorker:
                     selected_quality=job.selected_quality,
                 )
                 phase_timings_ms["download"] = self._elapsed_ms(download_started_at)
+            elif extracted.delivery_mode == DeliveryMode.DELEGATE_CNTV_CAPTURE:
+                artifact_path = self._download_via_cntv_capture(
+                    job_id=job_id,
+                    title=extracted.title,
+                    author_handle=extracted.author_handle,
+                    source_url=extracted.webpage_url or normalize_extraction_source_url(job.source_url),
+                    media_id=extracted.media_id,
+                    duration_seconds=extracted.duration_seconds,
+                )
+                phase_timings_ms["download"] = self._elapsed_ms(download_started_at)
+                if job.job_type == JobType.AUDIO_DOWNLOAD:
+                    merge_started_at = time.monotonic()
+                    artifact_path = self._extract_mp3(job_id=job_id, title=extracted.title, source_path=artifact_path)
+                    phase_timings_ms["merge"] = self._elapsed_ms(merge_started_at)
             else:
                 artifact_path = self._download_media(
                     job_id=job_id,
@@ -188,6 +206,7 @@ class DownloadJobWorker:
                     url=extracted.direct_url,
                     allowed_addresses=extracted.direct_url_addresses,
                     ext=extracted.file_extension,
+                    request_headers=extracted.request_headers,
                 )
                 phase_timings_ms["download"] = self._elapsed_ms(download_started_at)
                 if job.job_type == JobType.AUDIO_DOWNLOAD:
@@ -330,6 +349,7 @@ class DownloadJobWorker:
         url: str | None,
         allowed_addresses: tuple[str, ...],
         ext: str,
+        request_headers: tuple[tuple[str, str], ...] = (),
     ) -> Path:
         if not url:
             raise DownloadAppError("no direct media URL returned")
@@ -379,6 +399,7 @@ class DownloadJobWorker:
                 output_path=temp_path,
                 timeout_seconds=self._settings.provider_timeout_seconds,
                 progress_callback=progress_callback,
+                request_headers=request_headers,
             )
             if output_path.exists():
                 output_path.unlink()
@@ -386,6 +407,60 @@ class DownloadJobWorker:
             return output_path
         except Exception:
             self._cleanup_file(temp_path)
+            self._cleanup_file(output_path)
+            raise
+
+    def _download_via_cntv_capture(
+        self,
+        *,
+        job_id: str,
+        title: str | None,
+        author_handle: str | None,
+        source_url: str,
+        media_id: str | None,
+        duration_seconds: float | None,
+    ) -> Path:
+        if not media_id:
+            raise DownloadAppError("CNTV media identifier missing", "缺少央视视频标识。")
+        platform = detect_source_platform(source_url)
+        if platform not in {"cctv", "cntv"}:
+            raise DownloadAppError("invalid CNTV capture source URL", "央视视频链接无法识别。")
+        output_path = self._allocate_artifact_path(
+            stem=self._safe_artifact_stem(title, fallback=job_id),
+            ext="mp4",
+            directory=self._artifact_output_dir(JobType.DOWNLOAD, author_handle=author_handle, ext="mp4"),
+        )
+
+        def progress_callback(capture_progress: int, _: str) -> None:
+            self._update_download_progress(
+                job_id,
+                downloaded_bytes=None,
+                total_bytes=None,
+                speed_bytes_per_sec=None,
+                eta_seconds=None,
+                progress=self._progress_from_percent(capture_progress),
+            )
+
+        def cancel_callback() -> bool:
+            current = self._jobs.get(job_id)
+            return current is None or current.status == JobStatus.CANCELED
+
+        try:
+            result = self._cntv_capture.download(
+                site_name=platform,
+                output_path=output_path,
+                media_id=media_id,
+                duration_seconds=duration_seconds,
+                timeout_seconds=max(self._settings.provider_timeout_seconds, int(duration_seconds or 0), 120),
+                max_bytes=self._settings.download_max_bytes,
+                proxy=self._settings.ytdlp_proxy,
+                progress_callback=progress_callback,
+                cancel_callback=cancel_callback,
+            )
+            if result.stat().st_size > self._settings.download_max_bytes:
+                raise DownloadAppError("CNTV capture exceeds size limit", "视频文件超过下载大小限制。")
+            return result
+        except Exception:
             self._cleanup_file(output_path)
             raise
 
@@ -448,6 +523,9 @@ class DownloadJobWorker:
                     continue
                 if not self._is_retryable_delegate_download_error(exc):
                     raise
+                if "http error 416" in exc.message.lower():
+                    # 416 表示续传位置与服务器文件不符，残留的 .part 已不可信，必须清掉后从头下载。
+                    self._cleanup_delegate_outputs(job_id)
                 if (
                     self._settings.performance_mode == "auto"
                     and not did_downgrade_for_rate_limit
@@ -463,6 +541,8 @@ class DownloadJobWorker:
                 ):
                     retry_command = self._without_external_downloader(retry_command)
                     did_fallback_for_downloader = True
+                    # aria2c 与内置下载器的分片布局不同，残留 .part 被续传会触发 HTTP 416，故整体清理。
+                    self._cleanup_delegate_outputs(job_id)
                     self._record_strategy_event(job_id, "外部下载器不稳定，已切换内置下载器重试")
 
     def _raise_if_job_canceled(self, job_id: str) -> None:
@@ -471,22 +551,35 @@ class DownloadJobWorker:
             raise DownloadAppError("yt-dlp download canceled", "任务已取消。")
 
     def _run_delegate_download_once(self, *, job_id: str, command: list[str], source_url: str) -> None:
-        retry_command = self._settings.youtube_cookie_retry_command(command, source_url)
+        cookie_command = self._settings.youtube_cookie_retry_command(command, source_url)
         try:
             self._run_delegate_download(job_id=job_id, command=command)
+            return
         except DownloadAppError as exc:
-            if not retry_command or not is_ytdlp_login_required(exc.message):
+            if not cookie_command or not is_ytdlp_login_required(exc.message):
                 raise
-            self._cleanup_delegate_outputs(job_id)
-            try:
-                self._run_delegate_download(job_id=job_id, command=retry_command)
-            except DownloadAppError as retry_exc:
-                if is_ytdlp_login_required(retry_exc.message):
-                    raise DownloadAppError(
-                        ytdlp_safe_error_text(retry_exc.message),
-                        ytdlp_user_message(retry_exc.message, retried_with_cookie=True),
-                    ) from retry_exc
-                raise
+        self._cleanup_delegate_outputs(job_id)
+        try:
+            self._run_delegate_download(job_id=job_id, command=cookie_command)
+            return
+        except DownloadAppError as retry_exc:
+            if self._has_external_downloader(cookie_command) and self._is_retryable_delegate_download_error(retry_exc):
+                self._record_strategy_event(job_id, "外部下载器不稳定，已切换内置下载器重试")
+                self._cleanup_delegate_outputs(job_id)
+                try:
+                    self._run_delegate_download(
+                        job_id=job_id,
+                        command=self._without_external_downloader(cookie_command),
+                    )
+                    return
+                except DownloadAppError as builtin_exc:
+                    retry_exc = builtin_exc
+            if is_ytdlp_login_required(retry_exc.message):
+                raise DownloadAppError(
+                    ytdlp_safe_error_text(retry_exc.message),
+                    ytdlp_user_message(retry_exc.message, retried_with_cookie=True),
+                ) from retry_exc
+            raise retry_exc
 
     def _is_retryable_delegate_download_error(self, exc: DownloadAppError) -> bool:
         message = exc.message.lower()
@@ -666,13 +759,14 @@ class DownloadJobWorker:
         output_lines: list[str] = []
         state_lock = threading.Lock()
         last_progress_at: float | None = None
+        last_parsed_at: float | None = None
         last_reported_at = 0.0
         last_reported_progress: int | None = None
         last_reported_bytes: int | None = None
         reader_error: Exception | None = None
 
         def consume_progress() -> None:
-            nonlocal last_progress_at, last_reported_at, last_reported_progress, last_reported_bytes, reader_error
+            nonlocal last_progress_at, last_parsed_at, last_reported_at, last_reported_progress, last_reported_bytes, reader_error
             stdout_stream = getattr(process, "stdout", None)
             stderr_stream = getattr(process, "stderr", None)
             stream = stdout_stream if stdout_stream is not None else stderr_stream
@@ -692,6 +786,7 @@ class DownloadJobWorker:
                         continue
                     with state_lock:
                         last_progress_at = time.monotonic()
+                        last_parsed_at = last_progress_at
                     downloaded_bytes, total_bytes, speed_bytes_per_sec, eta_seconds, progress = parsed
                     force = total_bytes is not None and downloaded_bytes is not None and downloaded_bytes >= total_bytes
                     now = time.monotonic()
@@ -714,8 +809,40 @@ class DownloadJobWorker:
                 with state_lock:
                     reader_error = exc
 
+        stop_monitor = threading.Event()
+
+        def monitor_partial_growth() -> None:
+            # 外部下载器接管后 yt-dlp 不再打印进度：落盘文件在增长即视为有进展（避免看门狗误杀），并据此上报字节数与速度。
+            nonlocal last_progress_at
+            previous_bytes = self._delegate_partial_bytes(job_id)
+            previous_at = time.monotonic()
+            reported: tuple[int, int] | None = None
+            while not stop_monitor.wait(_PARTIAL_POLL_INTERVAL_SECONDS):
+                now = time.monotonic()
+                current_bytes = self._delegate_partial_bytes(job_id)
+                grew = current_bytes > previous_bytes
+                speed = int((current_bytes - previous_bytes) / max(now - previous_at, 1e-6)) if grew else 0
+                previous_bytes, previous_at = max(previous_bytes, current_bytes), now
+                with state_lock:
+                    if grew:
+                        last_progress_at = now
+                    parsed_recently = last_parsed_at is not None and now - last_parsed_at < _PARTIAL_POLL_INTERVAL_SECONDS * 3
+                if parsed_recently or current_bytes <= 0 or reported == (previous_bytes, speed):
+                    continue
+                reported = (previous_bytes, speed)
+                self._update_download_progress(
+                    job_id,
+                    downloaded_bytes=previous_bytes,
+                    total_bytes=None,
+                    speed_bytes_per_sec=speed,
+                    eta_seconds=None,
+                    progress=self._progress_from_bytes(previous_bytes, None),
+                )
+
         reader = threading.Thread(target=consume_progress, name=f"yt-dlp-progress-{job_id}", daemon=True)
         reader.start()
+        monitor = threading.Thread(target=monitor_partial_growth, name=f"yt-dlp-partial-monitor-{job_id}", daemon=True)
+        monitor.start()
         try:
             while True:
                 try:
@@ -734,6 +861,8 @@ class DownloadJobWorker:
                     reader.join(timeout=1)
                     raise DownloadAppError("yt-dlp download timed out", "下载长时间没有进展，请稍后重试。") from exc
         finally:
+            stop_monitor.set()
+            monitor.join(timeout=2)
             reader.join(timeout=1)
             stdout_stream = getattr(process, "stdout", None)
             if stdout_stream is not None:
@@ -1007,7 +1136,9 @@ class DownloadJobWorker:
     def _delegate_error_message(self, lines: list[str]) -> str:
         for line in reversed(lines):
             if line.startswith("ERROR:"):
-                return line.removeprefix("ERROR:").strip()
+                error_text = line.removeprefix("ERROR:").strip()
+                if error_text:
+                    return error_text
 
         ignored_prefixes = ("[download]", "[Merger]", "[Metadata]", "[VideoRemuxer]", "[ExtractAudio]")
         for line in reversed(lines):
@@ -1030,6 +1161,17 @@ class DownloadJobWorker:
             return ""
         message = "\n".join(diagnostics[-12:])
         return message[:3000]
+
+    def _delegate_partial_bytes(self, job_id: str) -> int:
+        total = 0
+        for path in self._settings.artifacts_dir.glob(f"{job_id}.*"):
+            if path.name.endswith((".aria2", ".ytdl")):
+                continue
+            try:
+                total += path.stat().st_size
+            except OSError:
+                continue
+        return total
 
     def _terminate_delegate_process(self, process: subprocess.Popen[str]) -> None:
         try:
@@ -1098,13 +1240,6 @@ class DownloadJobWorker:
             return fallback
         return cleaned[:120].rstrip(" .") or fallback
 
-    def _safe_creator_dir_name(self, author_handle: str | None) -> str | None:
-        cleaned = self._safe_artifact_stem(author_handle, fallback="")
-        cleaned = _ARTIFACT_CREATOR_PREFIX_RE.sub("", cleaned).strip(" .")
-        if not cleaned:
-            return None
-        return cleaned[:80].rstrip(" .") or None
-
     def _safe_child_dir(self, *parts: str) -> Path:
         root = self._settings.artifacts_dir.resolve()
         directory = self._settings.artifacts_dir.joinpath(*parts)
@@ -1119,20 +1254,14 @@ class DownloadJobWorker:
     def _artifact_output_dir(self, job_type: JobType, *, author_handle: str | None = None, ext: str | None = None) -> Path:
         if job_type == JobType.AUDIO_DOWNLOAD:
             return self._safe_child_dir("Audio")
-        creator_dir = self._safe_creator_dir_name(author_handle) if self._normalize_extension(ext or "") in _VIDEO_ARTIFACT_EXTENSIONS else None
-        if creator_dir is None:
-            return self._safe_child_dir("Videos")
-        return self._safe_child_dir("Videos", creator_dir)
+        return self._safe_child_dir("Videos")
 
     def _delegate_artifact_output_dir(self, ext: str, *, author_handle: str | None = None) -> Path:
         normalized_ext = self._normalize_extension(ext)
         audio_extensions = {"mp3", "m4a", "aac", "flac", "wav"}
         if normalized_ext in audio_extensions:
             return self._safe_child_dir("Audio")
-        creator_dir = self._safe_creator_dir_name(author_handle) if normalized_ext in _VIDEO_ARTIFACT_EXTENSIONS else None
-        if creator_dir is None:
-            return self._safe_child_dir("Videos")
-        return self._safe_child_dir("Videos", creator_dir)
+        return self._safe_child_dir("Videos")
 
     def _allocate_artifact_path(self, *, stem: str, ext: str, directory: Path | None = None) -> Path:
         normalized_ext = self._normalize_extension(ext)

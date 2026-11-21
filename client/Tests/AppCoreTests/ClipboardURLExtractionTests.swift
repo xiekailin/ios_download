@@ -35,6 +35,19 @@ import Testing
     #expect(ClipboardURLExtractor.firstSupportedURL(in: "皮皮虾 https://h5.pipix.com/s/abc123/ 这个太好笑了") == "https://h5.pipix.com/s/abc123/")
 }
 
+@Test func extractsAndDeduplicatesWechatChannelsShareURLsByVideoID() {
+    let text = """
+    视频号 https://weixin.qq.com/sph/AJseS1Gmt
+    同一条 https://weixin.qq.com/sph/AJseS1Gmt?from=copy
+    另一条 https://channels.weixin.qq.com/finder-preview/pages/sph?id=ANxgB9MB8i
+    """
+
+    #expect(ClipboardURLExtractor.supportedURLs(in: text) == [
+        "https://weixin.qq.com/sph/AJseS1Gmt",
+        "https://channels.weixin.qq.com/finder-preview/pages/sph?id=ANxgB9MB8i",
+    ])
+}
+
 @Test func extractsAllSupportedClipboardURLsInOrder() {
     let text = """
     第一条 https://x.com/demo/status/1

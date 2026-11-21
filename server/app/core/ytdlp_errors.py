@@ -26,6 +26,7 @@ def is_ytdlp_login_required(error_text: str) -> bool:
             "members only",
             "subscriber-only",
             "subscriber only",
+            "no video could be found in this tweet",
         )
     )
 
@@ -36,8 +37,26 @@ def ytdlp_safe_error_text(error_text: str) -> str:
     return error_text
 
 
+_COOKIE_READ_FAILURE_MARKERS = (
+    "could not copy",
+    "failed to decrypt",
+    "operation not permitted",
+    "permission denied",
+)
+
+
+def is_ytdlp_cookie_read_failure(error_text: str) -> bool:
+    """yt-dlp 无法读取浏览器 Cookie 库（缺少磁盘权限、库不存在或解密失败），此时重试并未带上任何登录态。"""
+    lowered = error_text.lower()
+    if "cookies database" in lowered and "could not find" in lowered:
+        return True
+    return "cookie" in lowered and any(marker in lowered for marker in _COOKIE_READ_FAILURE_MARKERS)
+
+
 def ytdlp_user_message(error_text: str, *, retried_with_cookie: bool = False) -> str:
     lowered = error_text.lower()
+    if is_ytdlp_cookie_read_failure(error_text):
+        return "未能读取浏览器的登录 Cookie。请在系统设置中给 XDownloaderMac 开启“完全磁盘访问权限”并重启 App，或导入已登录平台的 cookies.txt 后重试。"
     if is_ytdlp_login_required(error_text):
         if retried_with_cookie:
             return "该平台需要登录验证。已自动尝试使用已配置的登录 Cookie，请确认 Cookie 有效后重试。"

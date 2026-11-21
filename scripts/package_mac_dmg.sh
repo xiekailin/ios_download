@@ -10,6 +10,8 @@ PYTHON="${PYINSTALLER_VENV}/bin/python"
 PYINSTALLER="${PYINSTALLER_VENV}/bin/pyinstaller"
 DMG_DIR="${DMG_DIR:-${ROOT_DIR}/dist/dmg}"
 STAGE_DIR="${STAGE_DIR:-${ROOT_DIR}/dist/dmg-stage}"
+PLAYWRIGHT_BROWSERS_DIR="${PYINSTALLER_VENV}/playwright-browsers"
+BROWSER_ENTITLEMENTS="${ROOT_DIR}/scripts/macos-browser.entitlements.plist"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 NOTARIZE="${NOTARIZE:-0}"
 
@@ -30,17 +32,45 @@ prepare_pyinstaller() {
     "fastapi>=0.135.1,<1.0.0" \
     "pydantic>=2.12.5,<3.0.0" \
     "uvicorn>=0.42.0,<1.0.0" \
-    "httpx>=0.28.1,<1.0.0" \
+    "httpx[socks]>=0.28.1,<1.0.0" \
+    "playwright>=1.61.0,<2.0.0" \
     "python-multipart>=0.0.20,<1.0.0"
+
+  PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_DIR}" "${PYTHON}" -m playwright install chromium
 }
 
 sign_path() {
   local path="$1"
   if [[ "${SIGN_IDENTITY}" == "-" ]]; then
-    codesign --force --deep --sign - "${path}"
+    codesign --force --deep --entitlements "${BROWSER_ENTITLEMENTS}" --sign - "${path}"
   else
-    codesign --force --deep --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${path}"
+    codesign --force --deep --options runtime --timestamp \
+      --entitlements "${BROWSER_ENTITLEMENTS}" --sign "${SIGN_IDENTITY}" "${path}"
   fi
+}
+
+smoke_test_bundled_chromium() {
+  local app_path="$1"
+  local browser_root chromium_executable
+  browser_root="${app_path}/Contents/Resources/backend/xdownloader-backend/playwright-browsers"
+  chromium_executable="$(find "${browser_root}" -type f -path '*/Contents/MacOS/*' ! -name '*Helper*' -perm -111 | head -n 1)"
+  if [[ -z "${chromium_executable}" ]]; then
+    echo "Bundled Chromium executable not found" >&2
+    exit 1
+  fi
+  "${PYTHON}" - "${chromium_executable}" <<'PY'
+import subprocess
+import sys
+
+subprocess.run(
+    [sys.argv[1], "--headless", "--disable-gpu", "--no-sandbox", "--dump-dom", "about:blank"],
+    check=True,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.PIPE,
+    text=True,
+    timeout=30,
+)
+PY
 }
 
 verify_mounted_dmg() {
@@ -57,6 +87,7 @@ verify_mounted_dmg() {
   fi
   test -x "${mount_point}/${APP_NAME}/Contents/MacOS/XDownloaderMac"
   test -x "${mount_point}/${APP_NAME}/Contents/Resources/backend/xdownloader-backend/xdownloader-backend"
+  test -d "${mount_point}/${APP_NAME}/Contents/Resources/backend/xdownloader-backend/playwright-browsers"
   hdiutil detach "${mount_point}" >/dev/null
 }
 
@@ -103,6 +134,8 @@ if [[ ! -x "${ROOT_DIR}/dist/xdownloader-backend/xdownloader-backend" ]]; then
   echo "Backend executable not found: ${ROOT_DIR}/dist/xdownloader-backend/xdownloader-backend" >&2
   exit 1
 fi
+rm -rf "${ROOT_DIR}/dist/xdownloader-backend/playwright-browsers"
+cp -R "${PLAYWRIGHT_BROWSERS_DIR}" "${ROOT_DIR}/dist/xdownloader-backend/playwright-browsers"
 
 echo "Staging app..."
 rm -rf "${STAGE_DIR}"
@@ -116,6 +149,7 @@ ln -s /Applications "${STAGE_DIR}/Applications"
 echo "Signing app with identity: ${SIGN_IDENTITY}"
 sign_path "${STAGE_DIR}/${APP_NAME}"
 codesign --verify --deep --strict "${STAGE_DIR}/${APP_NAME}"
+smoke_test_bundled_chromium "${STAGE_DIR}/${APP_NAME}"
 
 echo "Creating DMG..."
 rm -f "${DMG_PATH}"

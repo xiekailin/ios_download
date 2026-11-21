@@ -548,6 +548,127 @@ struct APIClientTests {
     #expect(!status.isConfigured)
 }
 
+@Test func apiClientManagesWechatChannelsCookieCredential() async throws {
+    let fileURL = FileManager.default.temporaryDirectory.appending(path: "yuanbao-cookies-\(UUID().uuidString).txt")
+    try Data(".yuanbao.tencent.com\tTRUE\t/\tTRUE\t2147483647\tsession\tsecret".utf8).write(to: fileURL)
+    defer { try? FileManager.default.removeItem(at: fileURL) }
+    let apiClient = APIClient(baseURL: URL(string: "http://127.0.0.1:18767")!, session: makeSession(), localSecret: "secret-1")
+    let configuredResponse = Data(#"{"data":{"is_configured":true,"file_size":72,"updated_at":"2026-08-13T00:00:00Z"}}"#.utf8)
+    let emptyResponse = Data(#"{"data":{"is_configured":false,"file_size":null,"updated_at":null}}"#.utf8)
+    var requests: [(path: String, method: String)] = []
+
+    URLProtocolStub.handler = { request in
+        requests.append((request.url?.path ?? "", request.httpMethod ?? ""))
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer token-1")
+        #expect(request.value(forHTTPHeaderField: "X-XDownloader-Local-Secret") == "secret-1")
+        let response = request.httpMethod == "DELETE" ? emptyResponse : configuredResponse
+        return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, response)
+    }
+
+    let initial = try await apiClient.wechatChannelsCookieStatus(token: "token-1")
+    let uploaded = try await apiClient.uploadWechatChannelsCookies(fileURL: fileURL, token: "token-1")
+    let deleted = try await apiClient.deleteWechatChannelsCookies(token: "token-1")
+
+    #expect(initial.isConfigured)
+    #expect(uploaded.fileSize == 72)
+    #expect(!deleted.isConfigured)
+    #expect(requests.map(\.path) == [
+        "/api/v1/wechat-channels/cookies/status",
+        "/api/v1/wechat-channels/cookies",
+        "/api/v1/wechat-channels/cookies",
+    ])
+    #expect(requests.map(\.method) == ["GET", "POST", "DELETE"])
+}
+
+@Test func apiClientControlsWechatChannelsChromiumLogin() async throws {
+    let apiClient = APIClient(
+        baseURL: URL(string: "http://127.0.0.1:18767")!,
+        session: makeSession(),
+        localSecret: "secret-1"
+    )
+    let openResponse = Data(#"{"data":{"is_open":true}}"#.utf8)
+    let configuredResponse = Data(
+        #"{"data":{"is_configured":true,"file_size":96,"updated_at":"2026-08-13T00:00:00Z"}}"#.utf8
+    )
+    let closedResponse = Data(#"{"data":{"is_open":false}}"#.utf8)
+    var requests: [(path: String, method: String)] = []
+
+    URLProtocolStub.handler = { request in
+        requests.append((request.url?.path ?? "", request.httpMethod ?? ""))
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer token-1")
+        #expect(request.value(forHTTPHeaderField: "X-XDownloader-Local-Secret") == "secret-1")
+        let data: Data
+        if request.url?.path.hasSuffix("/save") == true {
+            data = configuredResponse
+        } else if request.httpMethod == "DELETE" {
+            data = closedResponse
+        } else {
+            data = openResponse
+        }
+        return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+    }
+
+    let opened = try await apiClient.startWechatChannelsBrowserLogin(token: "token-1")
+    let saved = try await apiClient.saveWechatChannelsBrowserLogin(token: "token-1")
+    let canceled = try await apiClient.cancelWechatChannelsBrowserLogin(token: "token-1")
+
+    #expect(opened.isOpen)
+    #expect(saved.isConfigured)
+    #expect(!canceled.isOpen)
+    #expect(requests.map(\.path) == [
+        "/api/v1/wechat-channels/browser-login/start",
+        "/api/v1/wechat-channels/browser-login/save",
+        "/api/v1/wechat-channels/browser-login",
+    ])
+    #expect(requests.map(\.method) == ["POST", "POST", "DELETE"])
+}
+
+@Test func apiClientManagesWechatArticleArchive() async throws {
+    let apiClient = APIClient(baseURL: URL(string: "http://127.0.0.1:18767")!, session: makeSession(), localSecret: "secret-1")
+    var requests: [(String, String)] = []
+    URLProtocolStub.handler = { request in
+        let path = request.url?.path ?? ""
+        requests.append((path, request.httpMethod ?? ""))
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer token-1")
+        let data: Data
+        if path.hasSuffix("/login/status") {
+            data = Data(#"{"data":{"is_open":false,"is_configured":true}}"#.utf8)
+        } else if path.hasSuffix("/accounts/search") {
+            #expect(request.url?.query?.contains("query=%E6%B5%8B%E8%AF%95") == true)
+            data = Data(#"{"data":{"items":[{"id":"fake-1","name":"测试公众号","avatar_url":null,"description":null,"article_count":0}]}}"#.utf8)
+        } else if path.hasSuffix("/collect") {
+            #expect(requestBodyString(request).contains("\"max_pages\":20"))
+            data = Data(#"{"data":{"account_id":"fake-1","account_name":"测试公众号","scanned_pages":2,"discovered_count":6,"stored_count":6,"reached_end":true}}"#.utf8)
+        } else if path.hasSuffix("/collect-page") {
+            #expect(requestBodyString(request).contains("\"start_page\":3"))
+            data = Data(#"{"data":{"account_id":"fake-1","account_name":"测试公众号","scanned_pages":1,"discovered_count":4,"stored_count":10,"reached_end":false,"source":"public_index"}}"#.utf8)
+        } else {
+            data = Data(#"{"data":{"items":[{"id":"a1","account_id":"fake-1","account_name":"测试公众号","title":"文章","url":"https://mp.weixin.qq.com/s/a1","cover_url":null,"published_at":123,"has_content":false}]}}"#.utf8)
+        }
+        return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+    }
+
+    let status = try await apiClient.wechatArticlesLoginStatus(token: "token-1")
+    let accounts = try await apiClient.searchWechatArticleAccounts(query: "测试", token: "token-1")
+    let collected = try await apiClient.collectWechatArticles(account: accounts[0], maxPages: 20, startPage: 0, token: "token-1")
+    let collectedPage = try await apiClient.collectWechatArticlePage(account: accounts[0], page: 3, token: "token-1")
+    let articles = try await apiClient.listWechatArticles(accountID: "fake-1", query: "", token: "token-1")
+
+    #expect(status.isConfigured)
+    #expect(accounts[0].name == "测试公众号")
+    #expect(collected.storedCount == 6)
+    #expect(collectedPage.discoveredCount == 4)
+    #expect(collectedPage.source == "public_index")
+    #expect(articles[0].title == "文章")
+    #expect(requests.map(\.0) == [
+        "/api/v1/wechat-articles/login/status",
+        "/api/v1/wechat-articles/accounts/search",
+        "/api/v1/wechat-articles/collect",
+        "/api/v1/wechat-articles/collect-page",
+        "/api/v1/wechat-articles/articles",
+    ])
+}
+
 @Test func apiClientUploadsAudioSeparationMultipartRequest() async throws {
     let fileURL = FileManager.default.temporaryDirectory.appending(path: "song-\(UUID().uuidString).mp3")
     try Data("audio-bytes".utf8).write(to: fileURL)

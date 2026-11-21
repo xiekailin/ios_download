@@ -131,6 +131,14 @@ actor MockAPIClient: ClientAPI {
     var requestedLogJobIDs: [String] = []
     var uploadedYouTubeCookieFileURLs: [URL] = []
     var deleteYouTubeCookiesCalls = 0
+    var wechatChannelsCookieStatusResult = WechatChannelsCookieStatus(isConfigured: false, fileSize: nil, updatedAt: nil)
+    var wechatChannelsCookieStatusCalls = 0
+    var uploadedWechatChannelsCookieFileURLs: [URL] = []
+    var deleteWechatChannelsCookiesCalls = 0
+    var startWechatChannelsBrowserLoginCalls = 0
+    var saveWechatChannelsBrowserLoginCalls = 0
+    var cancelWechatChannelsBrowserLoginCalls = 0
+    var saveWechatChannelsBrowserLoginError: Error?
 
     init(registration: DeviceRegistration, jobs: [Job], cancelJobError: Error? = nil, deleteJobError: Error? = nil, retryJobError: Error? = nil) {
         self.registration = registration
@@ -201,6 +209,39 @@ actor MockAPIClient: ClientAPI {
         return YouTubeCookieStatus(isConfigured: false, fileSize: nil, updatedAt: nil)
     }
 
+    func wechatChannelsCookieStatus(token: String) async throws -> WechatChannelsCookieStatus {
+        wechatChannelsCookieStatusCalls += 1
+        return wechatChannelsCookieStatusResult
+    }
+
+    func uploadWechatChannelsCookies(fileURL: URL, token: String) async throws -> WechatChannelsCookieStatus {
+        uploadedWechatChannelsCookieFileURLs.append(fileURL)
+        return wechatChannelsCookieStatusResult
+    }
+
+    func deleteWechatChannelsCookies(token: String) async throws -> WechatChannelsCookieStatus {
+        deleteWechatChannelsCookiesCalls += 1
+        return WechatChannelsCookieStatus(isConfigured: false, fileSize: nil, updatedAt: nil)
+    }
+
+    func startWechatChannelsBrowserLogin(token: String) async throws -> WechatChannelsBrowserLoginStatus {
+        startWechatChannelsBrowserLoginCalls += 1
+        return WechatChannelsBrowserLoginStatus(isOpen: true)
+    }
+
+    func saveWechatChannelsBrowserLogin(token: String) async throws -> WechatChannelsCookieStatus {
+        saveWechatChannelsBrowserLoginCalls += 1
+        if let saveWechatChannelsBrowserLoginError {
+            throw saveWechatChannelsBrowserLoginError
+        }
+        return wechatChannelsCookieStatusResult
+    }
+
+    func cancelWechatChannelsBrowserLogin(token: String) async throws -> WechatChannelsBrowserLoginStatus {
+        cancelWechatChannelsBrowserLoginCalls += 1
+        return WechatChannelsBrowserLoginStatus(isOpen: false)
+    }
+
     func scanYouTubeChannelMemberVideos(url: String, maxItems: Int, startIndex: Int, token: String) async throws -> YouTubeChannelMemberVideosScanResult {
         scannedYouTubeChannelURLs.append(url)
         scannedYouTubeChannelMaxItems.append(maxItems)
@@ -237,6 +278,14 @@ actor MockAPIClient: ClientAPI {
 
     func setYouTubeCookieStatusResult(_ result: YouTubeCookieStatus) {
         youtubeCookieStatusResult = result
+    }
+
+    func setWechatChannelsCookieStatusResult(_ result: WechatChannelsCookieStatus) {
+        wechatChannelsCookieStatusResult = result
+    }
+
+    func setWechatChannelsBrowserLoginError(_ error: Error?) {
+        saveWechatChannelsBrowserLoginError = error
     }
 
     func setYouTubeChannelScanResult(_ result: YouTubeChannelMemberVideosScanResult) {
@@ -535,6 +584,74 @@ func makeStore(apiBaseURL: URL = URL(string: "http://127.0.0.1:18767")!, bootstr
         #expect(store.errorMessage == "为保护登录 Cookie，云端上传必须使用 HTTPS。")
     }
     #expect(await apiClient.uploadedYouTubeCookieFileURLs.isEmpty)
+}
+
+@Test func appControllerFetchesAndUploadsWechatChannelsCookieCredential() async throws {
+    let registration = DeviceRegistration(deviceID: "device-1", accessToken: "token-1")
+    let apiClient = MockAPIClient(registration: registration, jobs: [makeJob()])
+    await apiClient.setWechatChannelsCookieStatusResult(
+        WechatChannelsCookieStatus(isConfigured: true, fileSize: 96, updatedAt: Date())
+    )
+    let controller = await makeController(apiClient: apiClient)
+    let store = await makeStore(apiBaseURL: URL(string: "https://example.com")!, bootstrapCode: "cloud-code")
+    let fileURL = FileManager.default.temporaryDirectory.appending(path: "yuanbao-cookies-\(UUID().uuidString).txt")
+    try Data(".yuanbao.tencent.com\tTRUE\t/\tTRUE\t2147483647\tsession\ttest-cookie\n".utf8).write(to: fileURL)
+    defer { try? FileManager.default.removeItem(at: fileURL) }
+
+    let initial = await controller.refreshWechatChannelsCookieStatus(store: store)
+    let uploaded = await controller.uploadWechatChannelsCookies(fileURL: fileURL, store: store)
+
+    await MainActor.run {
+        #expect(initial?.isConfigured == true)
+        #expect(uploaded?.fileSize == 96)
+        #expect(store.wechatChannelsCookieStatus?.isConfigured == true)
+        #expect(store.errorMessage == nil)
+    }
+    #expect(await apiClient.wechatChannelsCookieStatusCalls == 1)
+    #expect(await apiClient.uploadedWechatChannelsCookieFileURLs == [fileURL])
+}
+
+@Test func appControllerControlsWechatChannelsChromiumLogin() async throws {
+    let registration = DeviceRegistration(deviceID: "device-1", accessToken: "token-1")
+    let apiClient = MockAPIClient(registration: registration, jobs: [makeJob()])
+    await apiClient.setWechatChannelsCookieStatusResult(
+        WechatChannelsCookieStatus(isConfigured: true, fileSize: 128, updatedAt: Date())
+    )
+    let controller = await makeController(apiClient: apiClient)
+    let store = await makeStore()
+
+    let opened = await controller.startWechatChannelsBrowserLogin(store: store)
+    let saved = await controller.saveWechatChannelsBrowserLogin(store: store)
+    let canceled = await controller.cancelWechatChannelsBrowserLogin(store: store)
+
+    await MainActor.run {
+        #expect(opened?.isOpen == true)
+        #expect(saved?.isConfigured == true)
+        #expect(canceled?.isOpen == false)
+        #expect(store.wechatChannelsCookieStatus?.isConfigured == true)
+        #expect(store.errorMessage == nil)
+    }
+    #expect(await apiClient.startWechatChannelsBrowserLoginCalls == 1)
+    #expect(await apiClient.saveWechatChannelsBrowserLoginCalls == 1)
+    #expect(await apiClient.cancelWechatChannelsBrowserLoginCalls == 1)
+}
+
+@Test func appControllerPreservesBrowserLoginErrorForThePanel() async throws {
+    struct LoginRequiredError: LocalizedError {
+        var errorDescription: String? { "请先在浏览器窗口登录腾讯元宝。" }
+    }
+    let registration = DeviceRegistration(deviceID: "device-1", accessToken: "token-1")
+    let apiClient = MockAPIClient(registration: registration, jobs: [makeJob()])
+    await apiClient.setWechatChannelsBrowserLoginError(LoginRequiredError())
+    let controller = await makeController(apiClient: apiClient)
+    let store = await makeStore()
+
+    let saved = await controller.saveWechatChannelsBrowserLogin(store: store)
+
+    await MainActor.run {
+        #expect(saved == nil)
+        #expect(store.errorMessage == "请先在浏览器窗口登录腾讯元宝。")
+    }
 }
 
 @Test func submitCurrentURLAcceptsBilibiliURL() async throws {

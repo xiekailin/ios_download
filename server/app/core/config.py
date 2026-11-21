@@ -20,6 +20,22 @@ def _default_youtube_cookies_file() -> Path:
     return _default_data_dir() / "youtube" / "cookies.txt"
 
 
+def _default_wechat_channels_cookies_file() -> Path:
+    return _default_data_dir() / "wechat_channels" / "cookies.txt"
+
+
+def _default_wechat_articles_session_file() -> Path:
+    return _default_data_dir() / "wechat_articles" / "session.json"
+
+
+def _default_browser_profile_parent() -> Path:
+    return _default_data_dir() / "wechat_channels" / "browser-profiles"
+
+
+def _default_browser_session_parent() -> Path:
+    return _default_data_dir() / "wechat_channels" / "browser-sessions"
+
+
 def _get_int_env(name: str, default: int) -> int:
     raw = os.getenv(name)
     if raw is None:
@@ -155,6 +171,36 @@ def _is_youtube_url(source_url: str, *, allow_channel: bool = False) -> bool:
     return host == "youtu.be" and bool(parsed.path.strip("/")) and "/" not in parsed.path.strip("/")
 
 
+def _is_x_status_url(source_url: str) -> bool:
+    parsed = urlparse(source_url.strip())
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host not in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}:
+        return False
+    return "/status/" in (parsed.path or "")
+
+
+_X_COOKIE_DOMAINS = ("x.com", "twitter.com", "twimg.com")
+
+
+def _cookie_file_has_domains(path: Path, domains: tuple[str, ...]) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("#HttpOnly_"):
+            line = line.removeprefix("#HttpOnly_")
+        elif not line or line.startswith("#"):
+            continue
+        domain = line.split("\t", 1)[0].strip().lower().lstrip(".")
+        if any(domain == item or domain.endswith(f".{item}") for item in domains):
+            return True
+    return False
+
+
 @dataclass(slots=True)
 class Settings:
     app_name: str = "X Downloader API"
@@ -169,6 +215,14 @@ class Settings:
     youtube_cookies_disabled: bool = False
     youtube_cookies_file: Path = field(default_factory=_default_youtube_cookies_file)
     youtube_cookies_max_bytes: int = 2 * 1024 * 1024
+    wechat_channels_cookies_file: Path = field(default_factory=_default_wechat_channels_cookies_file)
+    wechat_channels_cookies_max_bytes: int = 2 * 1024 * 1024
+    wechat_articles_session_file: Path = field(default_factory=_default_wechat_articles_session_file)
+    wechat_articles_page_interval_seconds: int = 1
+    wechat_articles_frequency_retry_seconds: int = 60
+    wechat_articles_frequency_max_retries: int = 2
+    browser_profile_parent: Path = field(default_factory=_default_browser_profile_parent)
+    browser_session_parent: Path = field(default_factory=_default_browser_session_parent)
     youtube_js_runtime: str | None = None
     youtube_remote_components: str | None = None
     ffmpeg_binary: str = "ffmpeg"
@@ -207,6 +261,16 @@ class Settings:
         return [self.yt_dlp_binary]
 
     @property
+    def wechat_channels_browser_profile_parent(self) -> Path:
+        """Backward-compatible descriptive alias for the browser profile root."""
+        return self.browser_profile_parent
+
+    @property
+    def wechat_channels_browser_session_parent(self) -> Path:
+        """Backward-compatible descriptive alias for the browser session root."""
+        return self.browser_session_parent
+
+    @property
     def ytdlp_proxy_args(self) -> list[str]:
         if not self.ytdlp_proxy:
             return []
@@ -223,18 +287,30 @@ class Settings:
         return args
 
     def youtube_cookie_retry_args(self, source_url: str, *, allow_channel: bool = False) -> list[str]:
-        if not _is_youtube_url(source_url, allow_channel=allow_channel) or self.youtube_cookies_disabled:
+        is_youtube = _is_youtube_url(source_url, allow_channel=allow_channel)
+        if self.youtube_cookies_disabled or not (is_youtube or _is_x_status_url(source_url)):
             return []
         args: list[str] = []
-        if self.youtube_js_runtime:
+        if is_youtube and self.youtube_js_runtime:
             args.extend(["--js-runtimes", self.youtube_js_runtime])
-        if self.youtube_cookies_file.exists() and self.youtube_cookies_file.stat().st_size > 0:
+        if self._cookie_file_usable_for(is_youtube=is_youtube):
             args.extend(["--cookies", str(self.youtube_cookies_file)])
             return args
         if not self.youtube_cookies_from_browser:
             return []
         args.extend(["--cookies-from-browser", self.youtube_cookies_from_browser])
         return args
+
+    def _cookie_file_usable_for(self, *, is_youtube: bool) -> bool:
+        path = self.youtube_cookies_file
+        try:
+            if not path.exists() or path.stat().st_size <= 0:
+                return False
+        except OSError:
+            return False
+        if is_youtube:
+            return True
+        return _cookie_file_has_domains(path, _X_COOKIE_DOMAINS)
 
     def youtube_cookie_retry_command(self, command: list[str], source_url: str) -> list[str]:
         retry_args = self.youtube_cookie_retry_args(source_url)
@@ -281,6 +357,36 @@ class Settings:
             youtube_cookies_disabled=_get_bool_env("XDL_YOUTUBE_COOKIES_DISABLED", False),
             youtube_cookies_file=Path(os.getenv("XDL_YOUTUBE_COOKIES_FILE", data_dir / "youtube" / "cookies.txt")),
             youtube_cookies_max_bytes=_get_positive_int_env("XDL_YOUTUBE_COOKIES_MAX_BYTES", 2 * 1024 * 1024),
+            wechat_channels_cookies_file=Path(
+                os.getenv("XDL_WECHAT_CHANNELS_COOKIES_FILE", data_dir / "wechat_channels" / "cookies.txt")
+            ),
+            wechat_channels_cookies_max_bytes=_get_positive_int_env(
+                "XDL_WECHAT_CHANNELS_COOKIES_MAX_BYTES", 2 * 1024 * 1024
+            ),
+            wechat_articles_session_file=Path(
+                os.getenv("XDL_WECHAT_ARTICLES_SESSION_FILE", data_dir / "wechat_articles" / "session.json")
+            ),
+            wechat_articles_page_interval_seconds=_get_nonnegative_int_env(
+                "XDL_WECHAT_ARTICLES_PAGE_INTERVAL_SECONDS", 1
+            ),
+            wechat_articles_frequency_retry_seconds=_get_nonnegative_int_env(
+                "XDL_WECHAT_ARTICLES_FREQUENCY_RETRY_SECONDS", 60
+            ),
+            wechat_articles_frequency_max_retries=_get_nonnegative_int_env(
+                "XDL_WECHAT_ARTICLES_FREQUENCY_MAX_RETRIES", 2
+            ),
+            browser_profile_parent=Path(
+                os.getenv(
+                    "XDL_BROWSER_PROFILE_PARENT",
+                    os.getenv("XDL_WECHAT_CHANNELS_BROWSER_PROFILE_PARENT", data_dir / "wechat_channels" / "browser-profiles"),
+                )
+            ),
+            browser_session_parent=Path(
+                os.getenv(
+                    "XDL_BROWSER_SESSION_PARENT",
+                    os.getenv("XDL_WECHAT_CHANNELS_BROWSER_SESSION_PARENT", data_dir / "wechat_channels" / "browser-sessions"),
+                )
+            ),
             youtube_js_runtime=os.getenv("XDL_YOUTUBE_JS_RUNTIME") or None,
             youtube_remote_components=os.getenv("XDL_YOUTUBE_REMOTE_COMPONENTS") or None,
             ffmpeg_binary=os.getenv("XDL_FFMPEG_BINARY", "ffmpeg"),
@@ -316,3 +422,6 @@ class Settings:
     def ensure_directories(self) -> None:
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        for path in (self.browser_profile_parent, self.browser_session_parent):
+            path.mkdir(parents=True, exist_ok=True)
+            os.chmod(path, 0o700)

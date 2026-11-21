@@ -16,13 +16,19 @@ from typing import BinaryIO, Callable
 from urllib.parse import urlparse, urlunparse
 
 from app.core.errors import DownloadAppError
+from app.services.url_tools import is_public_download_address
 
 _CHUNK_SIZE = 1024 * 1024
 _MAX_HEADER_BYTES = 16 * 1024
 _MAX_LINE_BYTES = 4 * 1024
 _SEGMENT_MANIFEST_VERSION = 1
+_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 ProgressCallback = Callable[[int, int | None, int | None, int | None], None]
+RequestHeaders = tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +99,7 @@ class MediaDownloader:
         output_path: Path,
         timeout_seconds: int,
         progress_callback: ProgressCallback | None = None,
+        request_headers: RequestHeaders = (),
     ) -> None:
         parsed = urlparse(url)
         host = parsed.hostname
@@ -102,6 +109,7 @@ class MediaDownloader:
         self._ensure_safe_http_component(parsed.path)
         self._ensure_safe_http_component(parsed.params)
         self._ensure_safe_http_component(parsed.query)
+        header_lines = self._validate_request_headers(request_headers)
 
         port = parsed.port or 443
         path_and_query = urlunparse(("", "", parsed.path or "/", parsed.params, parsed.query, ""))
@@ -122,6 +130,7 @@ class MediaDownloader:
                     timeout_seconds=timeout_seconds,
                     ssl_context=context,
                     progress_callback=progress_callback,
+                    request_headers=header_lines,
                 )
                 return
             except DownloadAppError:
@@ -146,6 +155,7 @@ class MediaDownloader:
         timeout_seconds: int,
         ssl_context: ssl.SSLContext,
         progress_callback: ProgressCallback | None,
+        request_headers: tuple[str, ...],
     ) -> None:
         if self._max_connections > 1:
             probe = self._probe_range_support(
@@ -155,6 +165,7 @@ class MediaDownloader:
                 address=address,
                 timeout_seconds=timeout_seconds,
                 ssl_context=ssl_context,
+                request_headers=request_headers,
             )
             if probe is not None:
                 try:
@@ -170,6 +181,7 @@ class MediaDownloader:
                         etag=probe.etag,
                         last_modified=probe.last_modified,
                         progress_callback=progress_callback,
+                        request_headers=request_headers,
                     )
                     return
                 except DownloadAppError as exc:
@@ -184,6 +196,7 @@ class MediaDownloader:
                         timeout_seconds=timeout_seconds,
                         ssl_context=ssl_context,
                         progress_callback=progress_callback,
+                        request_headers=request_headers,
                     )
                     part_paths = [self._segment_part_path(output_path, segment) for segment in self._build_segments(probe.total_bytes)]
                     self._cleanup_segment_artifacts(part_paths, self._segment_manifest_path(output_path))
@@ -198,6 +211,7 @@ class MediaDownloader:
             timeout_seconds=timeout_seconds,
             ssl_context=ssl_context,
             progress_callback=progress_callback,
+            request_headers=request_headers,
         )
 
     def _download_single_from_address(
@@ -211,10 +225,17 @@ class MediaDownloader:
         timeout_seconds: int,
         ssl_context: ssl.SSLContext,
         progress_callback: ProgressCallback | None,
+        request_headers: tuple[str, ...],
     ) -> None:
         with socket.create_connection((address, port), timeout=timeout_seconds) as tcp_socket:
             with ssl_context.wrap_socket(tcp_socket, server_hostname=host) as tls_socket:
-                self._send_request(tls_socket, method="GET", host=host, path_and_query=path_and_query)
+                self._send_request(
+                    tls_socket,
+                    method="GET",
+                    host=host,
+                    path_and_query=path_and_query,
+                    extra_headers=request_headers,
+                )
                 tls_socket.settimeout(timeout_seconds)
                 with self._open_output_file(output_path) as output_file:
                     self._read_response_body(tls_socket, output_file, progress_callback)
@@ -235,11 +256,18 @@ class MediaDownloader:
         address: str,
         timeout_seconds: int,
         ssl_context: ssl.SSLContext,
+        request_headers: tuple[str, ...],
     ) -> _RangeProbe | None:
         try:
             with socket.create_connection((address, port), timeout=timeout_seconds) as tcp_socket:
                 with ssl_context.wrap_socket(tcp_socket, server_hostname=host) as tls_socket:
-                    self._send_request(tls_socket, method="HEAD", host=host, path_and_query=path_and_query)
+                    self._send_request(
+                        tls_socket,
+                        method="HEAD",
+                        host=host,
+                        path_and_query=path_and_query,
+                        extra_headers=request_headers,
+                    )
                     tls_socket.settimeout(timeout_seconds)
                     status_code, headers, _ = self._read_headers(tls_socket)
         except DownloadAppError:
@@ -281,6 +309,7 @@ class MediaDownloader:
         etag: str | None,
         last_modified: str | None,
         progress_callback: ProgressCallback | None,
+        request_headers: tuple[str, ...],
     ) -> None:
         if output_path.exists():
             raise DownloadAppError("temporary download path already exists")
@@ -329,6 +358,7 @@ class MediaDownloader:
                             ssl_context=ssl_context,
                             segment=segment,
                             tracker=tracker,
+                            request_headers=request_headers,
                         )
                         for segment, part_path in pending_segments
                     ]
@@ -355,6 +385,7 @@ class MediaDownloader:
         ssl_context: ssl.SSLContext,
         segment: _Segment,
         tracker: _ProgressTracker,
+        request_headers: tuple[str, ...],
     ) -> None:
         with socket.create_connection((address, port), timeout=timeout_seconds) as tcp_socket:
             with ssl_context.wrap_socket(tcp_socket, server_hostname=host) as tls_socket:
@@ -363,7 +394,7 @@ class MediaDownloader:
                     method="GET",
                     host=host,
                     path_and_query=path_and_query,
-                    extra_headers=(f"Range: bytes={segment.start}-{segment.end}",),
+                    extra_headers=(*request_headers, f"Range: bytes={segment.start}-{segment.end}"),
                 )
                 tls_socket.settimeout(timeout_seconds)
                 status_code, headers, remaining = self._read_headers(tls_socket)
@@ -395,9 +426,10 @@ class MediaDownloader:
         header_lines = [
             f"{method} {path_and_query} HTTP/1.1",
             f"Host: {host}",
-            "User-Agent: XDownloader/0.1",
+            f"User-Agent: {_BROWSER_USER_AGENT}",
             "Connection: close",
             "Accept: */*",
+            "Accept-Language: zh-CN,zh;q=0.9,en;q=0.6",
             *extra_headers,
         ]
         request = "\r\n".join(header_lines) + "\r\n\r\n"
@@ -746,13 +778,30 @@ class MediaDownloader:
             parsed = ip_address(address)
         except ValueError as exc:
             raise DownloadAppError("allowed download address must be an IP literal") from exc
-        if parsed.is_multicast or not parsed.is_global:
+        if not is_public_download_address(parsed):
             raise DownloadAppError("allowed download address is not public")
         return address
 
     def _ensure_safe_http_component(self, value: str) -> None:
         if any(char in {"\r", "\n"} for char in value):
             raise DownloadAppError("download URL contains invalid control characters")
+
+    def _validate_request_headers(self, headers: RequestHeaders) -> tuple[str, ...]:
+        validated: list[str] = []
+        seen: set[str] = set()
+        for name, value in headers:
+            normalized_name = name.strip().lower()
+            if normalized_name != "referer" or normalized_name in seen:
+                raise DownloadAppError("download request header is not allowed")
+            if not value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+                raise DownloadAppError("download request header contains invalid characters")
+            try:
+                value.encode("ascii")
+            except UnicodeEncodeError as exc:
+                raise DownloadAppError("download request header must be ASCII") from exc
+            seen.add(normalized_name)
+            validated.append(f"Referer: {value}")
+        return tuple(validated)
 
     def _open_output_file(self, output_path: Path) -> BinaryIO:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL

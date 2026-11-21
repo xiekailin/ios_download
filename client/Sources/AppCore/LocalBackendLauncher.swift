@@ -95,6 +95,7 @@ public struct LocalBackendLauncher: Sendable {
     public static let defaultStartupAttempts = 300
     public static let defaultStartupRetryDelay: Duration = .milliseconds(200)
     public static let defaultStartupTimeout: Duration = .seconds(60)
+    public static let requiredBackendAPIVersion = 3
 
     public init(
         healthURL: URL = URL(string: "http://127.0.0.1:18767/api/v1/health")!,
@@ -246,6 +247,9 @@ public struct LocalBackendLauncher: Sendable {
             }
             guard health.data.localProof == Self.localProof(secret: localSecret, nonce: nonce) else {
                 return .occupiedByOtherService
+            }
+            guard health.data.backendAPIVersion == Self.requiredBackendAPIVersion else {
+                return .mismatchedConfiguration
             }
             guard let youtubeCookiesDisabled = health.data.youtubeCookiesDisabled else {
                 return .mismatchedConfiguration
@@ -548,6 +552,7 @@ public struct LocalBackendLauncher: Sendable {
             let status: String
             let appName: String
             let localProof: String?
+            let backendAPIVersion: Int?
             let youtubeCookiesDisabled: Bool?
             let youtubeCookiesFromBrowser: String?
             let ytDlpProxy: String?
@@ -556,6 +561,7 @@ public struct LocalBackendLauncher: Sendable {
                 case status
                 case appName = "app_name"
                 case localProof = "local_proof"
+                case backendAPIVersion = "backend_api_version"
                 case youtubeCookiesDisabled = "youtube_cookies_disabled"
                 case youtubeCookiesFromBrowser = "youtube_cookies_from_browser"
                 case ytDlpProxy = "ytdlp_proxy"

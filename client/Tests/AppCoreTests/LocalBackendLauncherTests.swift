@@ -178,7 +178,7 @@ struct LocalBackendLauncherTests {
     BackendHealthProtocolStub.handler = { request in
         let nonce = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "nonce" })?.value ?? ""
         let proof = LocalBackendLauncher.localProof(secret: secret, nonce: nonce)
-        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome","youtube_cookies_disabled":false}}"#.utf8)
+        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","backend_api_version":3,"local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome","youtube_cookies_disabled":false}}"#.utf8)
     }
     let launcher = LocalBackendLauncher(
         healthURL: URL(string: "http://127.0.0.1:1/api/v1/health")!,
@@ -188,6 +188,24 @@ struct LocalBackendLauncherTests {
     )
 
     #expect(await launcher.checkHealth() == .healthy)
+}
+
+@Test func localBackendLauncherRejectsBackendWithoutRequiredAPIVersion() async throws {
+    let secret = "secret-1"
+    BackendHealthProtocolStub.requests = []
+    BackendHealthProtocolStub.handler = { request in
+        let nonce = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "nonce" })?.value ?? ""
+        let proof = LocalBackendLauncher.localProof(secret: secret, nonce: nonce)
+        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome","youtube_cookies_disabled":false}}"#.utf8)
+    }
+    let launcher = LocalBackendLauncher(
+        healthURL: URL(string: "http://127.0.0.1:1/api/v1/health")!,
+        environment: LocalBackendLauncher.defaultEnvironment(),
+        session: backendHealthSession(),
+        localSecret: secret
+    )
+
+    #expect(await launcher.checkHealth() == .unhealthy)
 }
 
 @Test func localBackendLauncherReportsUnhealthyWhenHealthIsInvalid() async throws {
@@ -208,7 +226,7 @@ struct LocalBackendLauncherTests {
     BackendHealthProtocolStub.handler = { request in
         let nonce = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "nonce" })?.value ?? ""
         let proof = LocalBackendLauncher.localProof(secret: secret, nonce: nonce)
-        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"\#(proof)","youtube_cookies_from_browser":null,"youtube_cookies_disabled":true}}"#.utf8)
+        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","backend_api_version":3,"local_proof":"\#(proof)","youtube_cookies_from_browser":null,"youtube_cookies_disabled":true}}"#.utf8)
     }
     let launcher = LocalBackendLauncher(
         healthURL: URL(string: "http://127.0.0.1:1/api/v1/health")!,
@@ -236,7 +254,7 @@ struct LocalBackendLauncherTests {
         BackendHealthProtocolStub.responseError = nil
         let nonce = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "nonce" })?.value ?? ""
         let proof = LocalBackendLauncher.localProof(secret: secret, nonce: nonce)
-        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome","youtube_cookies_disabled":false}}"#.utf8)
+        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","backend_api_version":3,"local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome","youtube_cookies_disabled":false}}"#.utf8)
     }
     let launcher = LocalBackendLauncher(
         healthURL: URL(string: "http://127.0.0.1:1/api/v1/health")!,
@@ -279,7 +297,7 @@ struct LocalBackendLauncherTests {
         BackendHealthProtocolStub.responseError = nil
         let nonce = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "nonce" })?.value ?? ""
         let proof = LocalBackendLauncher.localProof(secret: secret, nonce: nonce)
-        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome","youtube_cookies_disabled":false}}"#.utf8)
+        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","backend_api_version":3,"local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome","youtube_cookies_disabled":false}}"#.utf8)
     }
     let launcher = LocalBackendLauncher(
         healthURL: URL(string: "http://127.0.0.1:1/api/v1/health")!,
@@ -357,7 +375,7 @@ struct LocalBackendLauncherTests {
     BackendHealthProtocolStub.handler = { request in
         let nonce = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "nonce" })?.value ?? ""
         let proof = LocalBackendLauncher.localProof(secret: secret, nonce: nonce)
-        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"\#(proof)","youtube_cookies_from_browser":null,"youtube_cookies_disabled":true}}"#.utf8)
+        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","backend_api_version":3,"local_proof":"\#(proof)","youtube_cookies_from_browser":null,"youtube_cookies_disabled":true}}"#.utf8)
     }
     let process = MockBackendProcess()
     let launcher = LocalBackendLauncher(
@@ -384,7 +402,7 @@ struct LocalBackendLauncherTests {
     BackendHealthProtocolStub.requests = []
     BackendHealthProtocolStub.responseStatusCode = 200
     BackendHealthProtocolStub.handler = { _ in
-        Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"stale-proof","youtube_cookies_from_browser":null,"youtube_cookies_disabled":true}}"#.utf8)
+        Data(#"{"data":{"status":"ok","app_name":"X Downloader API","backend_api_version":3,"local_proof":"stale-proof","youtube_cookies_from_browser":null,"youtube_cookies_disabled":true}}"#.utf8)
     }
     let startRecorder = ProcessStartRecorder()
     let launcher = LocalBackendLauncher(
@@ -425,7 +443,7 @@ struct LocalBackendLauncherTests {
         }
         let nonce = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "nonce" })?.value ?? ""
         let proof = LocalBackendLauncher.localProof(secret: secret, nonce: nonce)
-        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"\#(proof)","youtube_cookies_from_browser":null,"youtube_cookies_disabled":true}}"#.utf8)
+        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","backend_api_version":3,"local_proof":"\#(proof)","youtube_cookies_from_browser":null,"youtube_cookies_disabled":true}}"#.utf8)
     }
     let process = MockBackendProcess()
     let launcher = LocalBackendLauncher(
@@ -469,7 +487,7 @@ struct LocalBackendLauncherTests {
         if healthChecks == 1 {
             let nonce = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "nonce" })?.value ?? ""
             let proof = LocalBackendLauncher.localProof(secret: secret, nonce: nonce)
-            return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"\#(proof)","youtube_cookies_from_browser":null,"youtube_cookies_disabled":true}}"#.utf8)
+            return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","backend_api_version":3,"local_proof":"\#(proof)","youtube_cookies_from_browser":null,"youtube_cookies_disabled":true}}"#.utf8)
         }
         BackendHealthProtocolStub.responseError = URLError(.cannotConnectToHost)
         return Data()
@@ -514,9 +532,9 @@ struct LocalBackendLauncherTests {
         let nonce = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "nonce" })?.value ?? ""
         let proof = LocalBackendLauncher.localProof(secret: secret, nonce: nonce)
         if healthChecks == 1 {
-            return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"\#(proof)","youtube_cookies_from_browser":null,"youtube_cookies_disabled":true}}"#.utf8)
+            return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","backend_api_version":3,"local_proof":"\#(proof)","youtube_cookies_from_browser":null,"youtube_cookies_disabled":true}}"#.utf8)
         }
-        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome","youtube_cookies_disabled":false}}"#.utf8)
+        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","backend_api_version":3,"local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome","youtube_cookies_disabled":false}}"#.utf8)
     }
     let launcher = LocalBackendLauncher(
         healthURL: URL(string: "http://127.0.0.1:1/api/v1/health")!,
@@ -546,7 +564,7 @@ struct LocalBackendLauncherTests {
     BackendHealthProtocolStub.handler = { request in
         let nonce = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "nonce" })?.value ?? ""
         let proof = LocalBackendLauncher.localProof(secret: secret, nonce: nonce)
-        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome"}}"#.utf8)
+        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","backend_api_version":3,"local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome"}}"#.utf8)
     }
     let process = MockBackendProcess()
     let launcher = LocalBackendLauncher(
@@ -575,7 +593,7 @@ struct LocalBackendLauncherTests {
     BackendHealthProtocolStub.handler = { request in
         let nonce = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "nonce" })?.value ?? ""
         let proof = LocalBackendLauncher.localProof(secret: secret, nonce: nonce)
-        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"\#(proof)","youtube_cookies_disabled":false}}"#.utf8)
+        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","backend_api_version":3,"local_proof":"\#(proof)","youtube_cookies_disabled":false}}"#.utf8)
     }
     let process = MockBackendProcess()
     let launcher = LocalBackendLauncher(
@@ -606,7 +624,7 @@ struct LocalBackendLauncherTests {
     BackendHealthProtocolStub.handler = { request in
         let nonce = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "nonce" })?.value ?? ""
         let proof = LocalBackendLauncher.localProof(secret: secret, nonce: nonce)
-        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome","youtube_cookies_disabled":false,"ytdlp_proxy":""}}"#.utf8)
+        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","backend_api_version":3,"local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome","youtube_cookies_disabled":false,"ytdlp_proxy":""}}"#.utf8)
     }
     let process = MockBackendProcess()
     let launcher = LocalBackendLauncher(
@@ -671,7 +689,7 @@ struct LocalBackendLauncherTests {
         }
         let nonce = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "nonce" })?.value ?? ""
         let proof = LocalBackendLauncher.localProof(secret: trustedSecret, nonce: nonce)
-        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome","youtube_cookies_disabled":false}}"#.utf8)
+        return Data(#"{"data":{"status":"ok","app_name":"X Downloader API","backend_api_version":3,"local_proof":"\#(proof)","youtube_cookies_from_browser":"chrome","youtube_cookies_disabled":false}}"#.utf8)
     }
     let trustedLauncher = LocalBackendLauncher(
         healthURL: URL(string: "http://127.0.0.1:1/api/v1/health")!,

@@ -28,6 +28,7 @@ def health(nonce: str | None = None, app_container: AppContainer = Depends(get_c
         "data": {
             "status": "ok",
             "app_name": app_container.settings.app_name,
+            "backend_api_version": 3,
             "environment": app_container.settings.env,
             "local_proof": local_proof,
             "youtube_cookies_from_browser": app_container.settings.youtube_cookies_from_browser,
