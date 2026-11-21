@@ -43,6 +43,7 @@ ffmpeg -version
 
 - Xcode 15+
 - iOS 17+ / macOS 14+
+- macOS 的 EPUB 转 PDF 功能需要 [Calibre](https://calibre-ebook.com/download_osx)（应用会自动检测官方 `ebook-convert` 引擎）
 
 ## 服务端启动
 
@@ -77,6 +78,8 @@ http://127.0.0.1:8000
 
 - 下载产物：`~/Downloads/XDownloader`
 - 数据库：`server/data/app.db`
+
+EPUB 转 PDF 不会上传文件。macOS 客户端支持批量选择 EPUB，默认输出到原书所在目录的“转换后的PDF”子目录，同名文件会自动编号而不会覆盖。默认生成 A4 PDF，保留封面、图片、内嵌字体、链接和 PDF 书签目录，并可选附加可打印目录。转换时显示百分比、当前阶段和已用时间，可随时取消。大书（几千页）可选“按卷拆分”或“按章节数”拆成多个 PDF，放在以书名命名的子文件夹中并同时转换多册（章节文件较多时默认按卷拆分），速度远快于整本一次转换；右侧预览只渲染前 30 个章节文件。受 DRM 保护的 EPUB 不支持转换。
 
 这些默认值可通过环境变量覆盖。
 

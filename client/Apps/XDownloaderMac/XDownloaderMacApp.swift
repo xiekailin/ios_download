@@ -3,6 +3,7 @@ import AppKit
 import IOKit.pwr_mgt
 import IOKit.ps
 import Networking
+import PDFKit
 import PlatformAdapters
 import SharedUI
 import Storage
@@ -167,6 +168,7 @@ struct XDownloaderMacApp: App {
     @State private var isClearHistoryConfirmationPresented = false
     @State private var isCreatePanelPresented = false
     @State private var isYouTubeChannelScanPanelPresented = false
+    @State private var isEpubPDFConverterPresented = false
     @State private var jobSearchText = ""
     @State private var selectedMaterialFilter: MaterialLibraryFilter = .all
     @State private var currentPreview: JobPreview?
@@ -2185,6 +2187,14 @@ struct XDownloaderMacApp: App {
             .frame(minWidth: 900, minHeight: 560)
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        isEpubPDFConverterPresented = true
+                    } label: {
+                        Label("EPUB 转 PDF", systemImage: "books.vertical.fill")
+                            .labelStyle(.iconOnly)
+                    }
+                    .accessibilityLabel("EPUB 转 PDF")
+
                     SettingsLink {
                         Label("设置", systemImage: "gearshape")
                             .labelStyle(.iconOnly)
@@ -2242,6 +2252,9 @@ struct XDownloaderMacApp: App {
             }
             .sheet(isPresented: $isYouTubeChannelScanPanelPresented) {
                 youtubeChannelScanPanel()
+            }
+            .sheet(isPresented: $isEpubPDFConverterPresented) {
+                EpubPDFConverterPanel()
             }
             .confirmationDialog(
                 "清理全部历史？",
@@ -2505,5 +2518,904 @@ private struct MacDownloadPerformanceSettingsView: View {
 
     private func hourTitle(_ value: Int) -> String {
         String(format: "%02d:00", value)
+    }
+}
+private enum EpubPDFConversionOutcome: Sendable {
+    case success(EpubPDFConversionResult)
+    case split(EpubSplitConversionResult)
+    case failure(fileName: String, message: String)
+    case cancelled
+}
+
+/// 面板内部的进度消息：单本转换与分册转换统一成百分比 + 阶段说明。
+private struct EpubPanelProgress: Sendable {
+    let percent: Int
+    let stage: String
+}
+
+private enum EpubSplitChoice: String, CaseIterable, Identifiable {
+    case none
+    case volume
+    case chapters
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .none: "不拆分"
+        case .volume: "按卷拆分"
+        case .chapters: "按章节数"
+        }
+    }
+}
+
+private struct EpubPDFConverterPanel: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var converter = EpubPDFConverter()
+    @State private var selectedEPUBs: [URL] = []
+    @State private var outputDirectory: URL?
+    @State private var options = EpubPDFConversionOptions.professionalA4
+    @State private var isConverting = false
+    @State private var completedCount = 0
+    @State private var convertedResults: [EpubPDFConversionResult] = []
+    @State private var failedMessages: [String] = []
+    @State private var statusMessage: String?
+    @State private var currentPercent = 0
+    @State private var currentStage: String?
+    @State private var splitChoice: EpubSplitChoice = .none
+    @State private var splitChapterCount = EpubSplitMode.defaultChapterCount
+    @State private var splitChoiceTouched = false
+    @State private var bookStructure: EpubPackageStructure?
+    @State private var bookStructureMessage: String?
+    @State private var currentBookStartedAt: Date?
+    @State private var cancellation: EpubPDFConversionCancellation?
+    @State private var isCancelling = false
+    @StateObject private var preview = EpubPDFPreviewModel()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            header
+            engineStatus
+            HStack(alignment: .top, spacing: 16) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        sourceSection
+                        outputSection
+                        splitSection
+                        optionsSection
+                    }
+                }
+                .frame(width: 400, alignment: .top)
+                EpubPDFPagePreviewPane(preview: preview)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            resultSection
+            footer
+        }
+        .padding(20)
+        .frame(minWidth: 920, minHeight: 640)
+        .frame(width: 960, height: 700)
+        .interactiveDismissDisabled(isConverting)
+        .onDisappear {
+            cancellation?.cancel()
+            preview.cancel()
+        }
+        .onChange(of: selectedEPUBs) { _, _ in
+            schedulePreview()
+            inspectFirstBook()
+        }
+        .onChange(of: options) { _, _ in
+            schedulePreview()
+        }
+        .onChange(of: converter.isEngineAvailable) { _, _ in
+            schedulePreview()
+        }
+    }
+
+    private func schedulePreview() {
+        // 正式转换期间不跑预览，避免两个 Calibre 进程抢 CPU。
+        guard !isConverting else { return }
+        preview.schedule(
+            epubURL: selectedEPUBs.first,
+            converter: converter,
+            options: options
+        )
+    }
+
+    private var header: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                Label("EPUB 转 PDF", systemImage: "books.vertical.fill")
+                    .font(.title2.weight(.semibold))
+                Text("默认按原书排版。输入页码可看真实书页；调整字号或行距后会重新渲染这一页。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("关闭") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+                .disabled(isConverting)
+        }
+    }
+
+    private var engineStatus: some View {
+        HStack(spacing: 10) {
+            Label(
+                converter.isEngineAvailable ? "Calibre 转换引擎已就绪" : "需要安装 Calibre 转换引擎",
+                systemImage: converter.isEngineAvailable ? "checkmark.seal.fill" : "exclamationmark.triangle.fill"
+            )
+            .foregroundStyle(converter.isEngineAvailable ? .green : .orange)
+            Spacer()
+            if !converter.isEngineAvailable {
+                Button("安装 Calibre") {
+                    guard let url = URL(string: "https://calibre-ebook.com/download_osx") else { return }
+                    NSWorkspace.shared.open(url)
+                }
+                Button("重新检测") { converter = EpubPDFConverter() }
+            }
+        }
+        .font(.footnote)
+        .padding(12)
+        .background(MacNativeStyle.subtleBackground, in: RoundedRectangle(cornerRadius: MacNativeStyle.cornerRadius))
+    }
+
+    private var sourceSection: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(selectedEPUBs.isEmpty ? "尚未选择电子书" : "已选 \(selectedEPUBs.count) 本")
+                        .foregroundStyle(selectedEPUBs.isEmpty ? .secondary : .primary)
+                    Spacer()
+                    Button("选择 EPUB…", action: chooseEPUBs)
+                        .disabled(isConverting)
+                }
+                if !selectedEPUBs.isEmpty {
+                    List(selectedEPUBs, id: \.path) { url in
+                        Label(url.lastPathComponent, systemImage: "book.closed")
+                            .lineLimit(1)
+                    }
+                    .frame(height: min(CGFloat(selectedEPUBs.count) * 24 + 12, 88))
+                }
+            }
+            .padding(4)
+        } label: {
+            Label("电子书", systemImage: "doc.badge.plus")
+        }
+    }
+
+    private var outputSection: some View {
+        GroupBox {
+            HStack {
+                Image(systemName: "folder")
+                    .foregroundStyle(.secondary)
+                Text(outputDirectory?.path ?? "选择 EPUB 后自动使用“转换后的PDF”子目录")
+                    .font(.footnote)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+                Spacer()
+                Button("更改…", action: chooseOutputDirectory)
+                    .disabled(isConverting)
+            }
+            .padding(4)
+        } label: {
+            Label("输出目录", systemImage: "folder.badge.gearshape")
+        }
+    }
+
+    private var splitMode: EpubSplitMode {
+        switch splitChoice {
+        case .none: .none
+        case .volume: .byVolume
+        case .chapters: .byChapterCount(splitChapterCount)
+        }
+    }
+
+    /// 大书（章节文件很多）建议拆分：整本一次渲染可能要几十分钟，阅读器也难以打开。
+    private static let largeBookChapterThreshold = 300
+
+    private var splitSection: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("拆分", selection: Binding(
+                    get: { splitChoice },
+                    set: { newValue in
+                        splitChoice = newValue
+                        splitChoiceTouched = true
+                    }
+                )) {
+                    ForEach(EpubSplitChoice.allCases) { choice in
+                        Text(choice.title).tag(choice)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .disabled(isConverting)
+
+                if splitChoice == .chapters {
+                    Stepper(
+                        "每 \(splitChapterCount) 个章节文件一册",
+                        value: $splitChapterCount,
+                        in: EpubSplitMode.chapterCountRange,
+                        step: 50
+                    )
+                    .disabled(isConverting)
+                }
+
+                Text(splitPlanDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(4)
+        } label: {
+            Label("拆分成多个 PDF", systemImage: "square.split.2x1")
+        }
+    }
+
+    private var splitPlanDescription: String {
+        if let bookStructureMessage { return bookStructureMessage }
+        guard let bookStructure else {
+            return "大书拆成多册后会同时转换多册，速度快很多，单个 PDF 也更容易打开。"
+        }
+        let parts = EpubSplitPlanner.plan(
+            spineCount: bookStructure.spineCount,
+            entries: bookStructure.topLevelEntries,
+            mode: splitMode
+        )
+        let batchNote = selectedEPUBs.count > 1 ? "（以第一本为例，每本书分别拆分）" : ""
+        guard !parts.isEmpty else {
+            return bookStructure.spineCount >= Self.largeBookChapterThreshold
+                ? "这本书有 \(bookStructure.spineCount) 个章节文件，整本转换会很慢，建议拆分。\(batchNote)"
+                : "这本书有 \(bookStructure.spineCount) 个章节文件，整本转换即可。\(batchNote)"
+        }
+        let names = parts.prefix(3).map(\.title).joined(separator: "、")
+        let more = parts.count > 3 ? " 等" : ""
+        return "将拆成 \(parts.count) 个 PDF，同时转 \(EpubPDFConverter.defaultMaximumConcurrentParts) 册：\(names)\(more)。放在以书名命名的子文件夹里。\(batchNote)"
+    }
+
+    private func inspectFirstBook() {
+        bookStructure = nil
+        guard let first = selectedEPUBs.first else {
+            bookStructureMessage = nil
+            return
+        }
+        bookStructureMessage = "正在分析目录结构…"
+        Task { @MainActor in
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<EpubPackageStructure, Error> in
+                let didAccess = first.startAccessingSecurityScopedResource()
+                defer { if didAccess { first.stopAccessingSecurityScopedResource() } }
+                return Result { try EpubVolumeSplitter.inspect(epubURL: first) }
+            }.value
+            guard selectedEPUBs.first == first else { return }
+            switch result {
+            case let .success(structure):
+                bookStructure = structure
+                bookStructureMessage = nil
+                if !splitChoiceTouched {
+                    splitChoice = structure.spineCount >= Self.largeBookChapterThreshold ? .volume : .none
+                }
+            case let .failure(error):
+                bookStructureMessage = "无法分析目录（\(error.localizedDescription)），仍可整本转换。"
+            }
+        }
+    }
+
+    private var optionsSection: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                Picker("页面尺寸", selection: $options.paperSize) {
+                    ForEach(EpubPDFConversionOptions.PaperSize.allCases) { size in
+                        Text(size.title).tag(size)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(isConverting)
+
+                Toggle("使用原书字号和行距", isOn: $options.followOriginalTypography)
+                    .disabled(isConverting)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("正文字号")
+                        Spacer()
+                        Text(options.followOriginalTypography ? "原书" : "\(options.bodyFontSizePoints) pt")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(options.bodyFontSizePoints) },
+                            set: { newValue in
+                                options.followOriginalTypography = false
+                                options.bodyFontSizePoints = EpubPDFTypography.clampedBodyFontSizePoints(Int(newValue.rounded()))
+                            }
+                        ),
+                        in: Double(EpubPDFTypography.minimumBodyFontSizePoints)...Double(EpubPDFTypography.maximumBodyFontSizePoints),
+                        step: 1
+                    )
+                    .disabled(isConverting)
+                    .opacity(options.followOriginalTypography ? 0.45 : 1)
+                    .accessibilityLabel("正文字号")
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("行距")
+                        Spacer()
+                        Text(options.followOriginalTypography ? "原书" : lineHeightValueText)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(options.lineHeightPercent) },
+                            set: { newValue in
+                                options.followOriginalTypography = false
+                                options.lineHeightPercent = EpubPDFTypography.clampedLineHeightPercent(Int(newValue.rounded()))
+                            }
+                        ),
+                        in: Double(EpubPDFTypography.minimumLineHeightPercent)...Double(EpubPDFTypography.maximumLineHeightPercent),
+                        step: 5
+                    )
+                    .disabled(isConverting)
+                    .opacity(options.followOriginalTypography ? 0.45 : 1)
+                    .accessibilityLabel("行距")
+                    .accessibilityValue(lineHeightValueText)
+                    HStack(spacing: 6) {
+                        ForEach(EpubPDFTypography.lineHeightPresets, id: \.percent) { preset in
+                            let selected = !options.followOriginalTypography && options.lineHeightPercent == preset.percent
+                            Button(preset.title) {
+                                options.followOriginalTypography = false
+                                options.lineHeightPercent = preset.percent
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(selected ? Color.accentColor : Color.secondary)
+                            .disabled(isConverting)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                }
+
+                Toggle("每页底部显示页码", isOn: $options.addPageNumbers)
+                    .disabled(isConverting)
+                Toggle("在 PDF 末尾附加可打印目录", isOn: $options.addPrintableTableOfContents)
+                    .disabled(isConverting)
+                Text("不勾选原书时，右边会按你设的字号和行距重新画出这一页。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(4)
+        } label: {
+            Label("排版选项", systemImage: "textformat.size")
+        }
+    }
+
+    private var lineHeightValueText: String {
+        let points = EpubPDFTypography.lineHeightPoints(
+            fontSizePoints: options.bodyFontSizePoints,
+            lineHeightPercent: options.lineHeightPercent
+        )
+        if let preset = EpubPDFTypography.lineHeightPreset(for: options.lineHeightPercent) {
+            return "\(preset.title) \(options.lineHeightPercent)% · \(points) pt"
+        }
+        return "\(options.lineHeightPercent)% · \(points) pt"
+    }
+
+    @ViewBuilder
+    private var resultSection: some View {
+        if isConverting {
+            conversionProgressView
+        } else if !convertedResults.isEmpty || !failedMessages.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                if !convertedResults.isEmpty {
+                    Label("已生成 \(convertedResults.count) 个 PDF", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    HStack {
+                        Button("在 Finder 中显示") {
+                            NSWorkspace.shared.activateFileViewerSelecting(convertedResults.map(\.outputURL))
+                        }
+                        if convertedResults.count == 1, let result = convertedResults.first {
+                            Button("打开 PDF") { NSWorkspace.shared.open(result.outputURL) }
+                            Text(ByteCountFormatter.string(fromByteCount: Int64(result.fileSize), countStyle: .file))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                ForEach(failedMessages, id: \.self) { message in
+                    Label(message, systemImage: "xmark.circle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                }
+            }
+        } else if let statusMessage {
+            Text(statusMessage)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    /// 总进度 = 已完成本数 + 当前这本的 Calibre 百分比；渲染阶段百分比会长时间停在 70%，
+    /// 所以同时显示阶段说明和已用时间，让用户知道仍在工作。
+    private var conversionProgressView: some View {
+        let total = max(selectedEPUBs.count, 1)
+        let bookPercent = currentPercent
+        let overall = (Double(completedCount) + Double(bookPercent) / 100) / Double(total)
+        let index = min(completedCount + 1, selectedEPUBs.count)
+        let bookName = selectedEPUBs.indices.contains(completedCount)
+            ? selectedEPUBs[completedCount].deletingPathExtension().lastPathComponent
+            : ""
+        return VStack(alignment: .leading, spacing: 6) {
+            ProgressView(value: overall)
+            HStack(spacing: 8) {
+                Text(total > 1 ? "第 \(index) / \(total) 本 · \(bookPercent)%" : "\(bookPercent)%")
+                    .monospacedDigit()
+                    .fontWeight(.medium)
+                Text(isCancelling ? "正在取消…（大书渲染中，Calibre 可能需要十几秒才能停下）" : (currentStage ?? "正在启动 Calibre…"))
+                    .lineLimit(1)
+                Spacer()
+                if let currentBookStartedAt {
+                    TimelineView(.periodic(from: currentBookStartedAt, by: 1)) { context in
+                        Text("已用 \(Self.elapsedText(from: currentBookStartedAt, to: context.date))")
+                            .monospacedDigit()
+                    }
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            if !bookName.isEmpty {
+                Text(bookName)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+    }
+
+    private static func elapsedText(from start: Date, to now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(start)))
+        let hours = seconds / 3600
+        let minutes = (seconds % 3600) / 60
+        let secs = seconds % 60
+        return hours > 0
+            ? String(format: "%d:%02d:%02d", hours, minutes, secs)
+            : String(format: "%02d:%02d", minutes, secs)
+    }
+
+    private var footer: some View {
+        HStack {
+            Text("全程本地处理；受 DRM 保护的 EPUB 无法转换。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            if isConverting {
+                Button("取消转换", role: .cancel) {
+                    isCancelling = true
+                    cancellation?.cancel()
+                }
+                .disabled(isCancelling)
+            } else {
+                Button(action: startConversion) {
+                    Label(selectedEPUBs.count > 1 ? "批量转换" : "开始转换", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(selectedEPUBs.isEmpty || outputDirectory == nil || !converter.isEngineAvailable)
+            }
+        }
+    }
+
+    private func chooseEPUBs() {
+        let panel = NSOpenPanel()
+        panel.title = "选择 EPUB 电子书"
+        panel.allowedContentTypes = [UTType(filenameExtension: "epub") ?? .data]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        guard panel.runModal() == .OK else { return }
+        selectedEPUBs = panel.urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        if let first = selectedEPUBs.first {
+            outputDirectory = first.deletingLastPathComponent().appending(path: "转换后的PDF", directoryHint: .isDirectory)
+        }
+        resetResults()
+    }
+
+    private func chooseOutputDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择 PDF 输出目录"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.canChooseFiles = false
+        panel.directoryURL = outputDirectory
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        outputDirectory = url
+        resetResults()
+    }
+
+    private func resetResults() {
+        convertedResults = []
+        failedMessages = []
+        statusMessage = nil
+        completedCount = 0
+    }
+
+    private func startConversion() {
+        guard !isConverting, let outputDirectory else { return }
+        let inputs = selectedEPUBs
+        let conversionOptions = options
+        let activeConverter = converter
+        let activeSplitMode = splitMode
+        let activeCancellation = EpubPDFConversionCancellation()
+        resetResults()
+        // 先停掉预览，让正式转换独占 CPU。
+        preview.pauseForConversion()
+        cancellation = activeCancellation
+        isCancelling = false
+        isConverting = true
+        statusMessage = "正在准备转换…"
+
+        Task { @MainActor in
+            var wasCancelled = false
+            var firstBookOutput: URL?
+            for inputURL in inputs {
+                if activeCancellation.isCancelled {
+                    wasCancelled = true
+                    break
+                }
+                currentPercent = 0
+                currentStage = nil
+                currentBookStartedAt = Date()
+                // Calibre 进度在后台线程回调，经 AsyncStream 回到主线程更新界面。
+                let (progressStream, progressContinuation) = AsyncStream.makeStream(
+                    of: EpubPanelProgress.self,
+                    bufferingPolicy: .bufferingNewest(1)
+                )
+                let progressTask = Task { @MainActor in
+                    for await value in progressStream {
+                        currentPercent = value.percent
+                        currentStage = value.stage
+                    }
+                }
+                let outcome = await Task.detached(priority: .userInitiated) {
+                    defer { progressContinuation.finish() }
+                    do {
+                        let didAccess = inputURL.startAccessingSecurityScopedResource()
+                        defer {
+                            if didAccess { inputURL.stopAccessingSecurityScopedResource() }
+                        }
+                        if activeSplitMode != .none {
+                            return EpubPDFConversionOutcome.split(
+                                try activeConverter.convertSplit(
+                                    inputURL: inputURL,
+                                    outputDirectory: outputDirectory,
+                                    options: conversionOptions,
+                                    mode: activeSplitMode,
+                                    cancellation: activeCancellation,
+                                    progress: { progressContinuation.yield(EpubPanelProgress(percent: $0.percent, stage: $0.stageTitle)) }
+                                )
+                            )
+                        }
+                        let outputURL = activeConverter.suggestedOutputURL(for: inputURL, in: outputDirectory)
+                        return EpubPDFConversionOutcome.success(
+                            try activeConverter.convert(
+                                inputURL: inputURL,
+                                outputURL: outputURL,
+                                options: conversionOptions,
+                                cancellation: activeCancellation,
+                                progress: { progressContinuation.yield(EpubPanelProgress(percent: $0.percent, stage: $0.stageTitle)) }
+                            )
+                        )
+                    } catch EpubPDFConverterError.cancelled {
+                        return EpubPDFConversionOutcome.cancelled
+                    } catch {
+                        return EpubPDFConversionOutcome.failure(
+                            fileName: inputURL.lastPathComponent,
+                            message: error.localizedDescription
+                        )
+                    }
+                }.value
+                await progressTask.value
+                switch outcome {
+                case let .success(result):
+                    convertedResults.append(result)
+                    if inputURL == inputs.first { firstBookOutput = result.outputURL }
+                case let .split(result):
+                    convertedResults.append(contentsOf: result.outputs)
+                    failedMessages.append(contentsOf: result.failures.map { "\(inputURL.lastPathComponent) · \($0)" })
+                    if inputURL == inputs.first { firstBookOutput = result.outputs.first?.outputURL }
+                    wasCancelled = result.wasCancelled
+                case let .failure(fileName, message):
+                    failedMessages.append("\(fileName)：\(message)")
+                case .cancelled:
+                    wasCancelled = true
+                }
+                if wasCancelled { break }
+                completedCount += 1
+            }
+            isConverting = false
+            isCancelling = false
+            cancellation = nil
+            currentPercent = 0
+            currentStage = nil
+            currentBookStartedAt = nil
+            if wasCancelled {
+                statusMessage = convertedResults.isEmpty
+                    ? "已取消转换，未完成的 PDF 已清理。"
+                    : "已取消，已经完成的 \(convertedResults.count) 个 PDF 已保留。"
+            } else {
+                statusMessage = failedMessages.isEmpty ? "全部转换完成。" : "转换完成，部分文件失败。"
+            }
+            // 预览的就是第一本：转完直接展示成品 PDF，不必再跑一次转换。
+            preview.finishConversion(previewedBookOutput: firstBookOutput)
+        }
+    }
+}
+
+@MainActor
+private final class EpubPDFPreviewModel: ObservableObject {
+    @Published var pageNumber = 1
+    @Published var pageCount = 0
+    @Published var isRendering = false
+    @Published var message = "选择电子书后，这里显示原书真实页。"
+    @Published var document: PDFDocument?
+    @Published var scopeNote: String?
+
+    struct PreviewSource: Sendable {
+        let book: URL
+        let epub: URL
+        let totalChapters: Int?
+        let isExcerpt: Bool
+    }
+
+    private var generation = 0
+    private var activeCancellation: EpubPDFConversionCancellation?
+    /// 预览只渲染前若干个章节文件：整本大书一次渲染要几十分钟，预览一页不值得。
+    /// 截取后的 EPUB 按书缓存，只调字号行距时不必重新截取。
+    private var previewSource: PreviewSource?
+    nonisolated private let sourceDirectory: URL
+    nonisolated static let previewChapterLimit = 30
+    /// 每个面板一个临时目录，每次渲染单独一个文件：被取消的旧进程还没退出时，不会和新进程抢写同一个文件。
+    nonisolated private let workDirectory: URL
+
+    init() {
+        let id = UUID().uuidString
+        workDirectory = FileManager.default.temporaryDirectory
+            .appending(path: "xdl-epub-preview-\(id)", directoryHint: .isDirectory)
+        sourceDirectory = FileManager.default.temporaryDirectory
+            .appending(path: "xdl-epub-preview-source-\(id)", directoryHint: .isDirectory)
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: workDirectory)
+        try? FileManager.default.removeItem(at: sourceDirectory)
+    }
+
+    /// 停止正在进行的预览渲染（终止对应 Calibre 进程）。
+    func cancel() {
+        generation += 1
+        activeCancellation?.cancel()
+        activeCancellation = nil
+        isRendering = false
+    }
+
+    func pauseForConversion() {
+        let wasRendering = isRendering
+        cancel()
+        if wasRendering || document == nil {
+            message = "正式转换中，已暂停预览以加快速度。"
+        }
+    }
+
+    /// 正式转换结束：预览的那本书转成功就直接展示成品，否则提示如何恢复预览。
+    func finishConversion(previewedBookOutput: URL?) {
+        guard let previewedBookOutput, let finished = PDFDocument(url: previewedBookOutput) else {
+            if document == nil {
+                message = "预览已暂停；修改设置或重新选择电子书后会重新渲染。"
+            }
+            return
+        }
+        document = finished
+        scopeNote = nil
+        pageCount = finished.pageCount
+        pageNumber = EpubPDFTypography.clampedPageNumber(pageNumber, pageCount: pageCount)
+        message = "这是转换好的成品 PDF，第 \(pageNumber) 页。"
+    }
+
+    func schedule(epubURL: URL?, converter: EpubPDFConverter, options: EpubPDFConversionOptions) {
+        cancel()
+        let current = generation
+        guard let epubURL else {
+            document = nil
+            pageCount = 0
+            pageNumber = 1
+            scopeNote = nil
+            message = "选择电子书后，这里显示原书真实页。"
+            return
+        }
+        if previewSource?.book != epubURL {
+            previewSource = nil
+            try? FileManager.default.removeItem(at: sourceDirectory)
+        }
+        guard converter.isEngineAvailable else {
+            message = "需要安装 Calibre 才能预览原书页。"
+            return
+        }
+
+        isRendering = true
+        message = options.followOriginalTypography ? "正在渲染原书页…" : "正在按当前字号和行距渲染这一页…"
+        let cancellation = EpubPDFConversionCancellation()
+        activeCancellation = cancellation
+        let workDirectory = workDirectory
+        let outputURL = workDirectory.appending(path: "preview-\(current).pdf")
+        let cachedSource = previewSource
+        let sourceDirectory = sourceDirectory
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard current == generation else { return }
+            let result = await Task.detached(priority: .utility) { () -> Result<(URL, PreviewSource), Error> in
+                do {
+                    let didAccess = epubURL.startAccessingSecurityScopedResource()
+                    defer {
+                        if didAccess { epubURL.stopAccessingSecurityScopedResource() }
+                    }
+                    let source = try cachedSource ?? Self.makePreviewSource(book: epubURL, in: sourceDirectory)
+                    if cancellation.isCancelled { throw EpubPDFConverterError.cancelled }
+                    var previewOptions = options
+                    previewOptions.subsetEmbeddedFonts = false
+                    previewOptions.addPrintableTableOfContents = false
+                    _ = try converter.convert(
+                        inputURL: source.epub,
+                        outputURL: outputURL,
+                        options: previewOptions,
+                        replaceExisting: true,
+                        cancellation: cancellation
+                    )
+                    return .success((outputURL, source))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard current == generation else { return }
+            activeCancellation = nil
+            isRendering = false
+            switch result {
+            case let .success((url, source)):
+                previewSource = source
+                scopeNote = source.isExcerpt
+                    ? "（预览只渲染前 \(Self.previewChapterLimit) 个章节文件，全书共 \(source.totalChapters ?? 0) 个；正式转换是整本。）"
+                    : nil
+                let document = PDFDocument(url: url)
+                self.document = document
+                // 新页面已接管显示后再清理旧预览文件（PDFKit 会按需从文件读页）。
+                if let old = try? FileManager.default.contentsOfDirectory(at: workDirectory, includingPropertiesForKeys: nil) {
+                    for file in old where file != url { try? FileManager.default.removeItem(at: file) }
+                }
+                let count = document?.pageCount ?? 0
+                pageCount = count
+                pageNumber = EpubPDFTypography.clampedPageNumber(pageNumber, pageCount: count)
+                message = count == 0 ? "没有可预览的页面。" : "这是转换后的第 \(pageNumber) 页，不是模拟文字。"
+            case let .failure(error):
+                if case EpubPDFConverterError.cancelled = error { return }
+                document = nil
+                pageCount = 0
+                scopeNote = nil
+                message = error.localizedDescription
+            }
+        }
+    }
+
+    /// 生成预览用的 EPUB：大书截取前若干章节文件；结构无法解析时退回整本，保证仍能预览。
+    nonisolated private static func makePreviewSource(book: URL, in directory: URL) throws -> PreviewSource {
+        guard let structure = try? EpubVolumeSplitter.inspect(epubURL: book),
+              structure.spineCount > previewChapterLimit else {
+            return PreviewSource(book: book, epub: book, totalChapters: nil, isExcerpt: false)
+        }
+        let work = directory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let excerpt = try EpubVolumeSplitter.makePartEPUBs(
+            epubURL: book,
+            parts: [EpubSplitPart(number: 1, title: "预览", spineRange: 0..<previewChapterLimit)],
+            workDirectory: work
+        )
+        guard let epub = excerpt.first else {
+            return PreviewSource(book: book, epub: book, totalChapters: nil, isExcerpt: false)
+        }
+        return PreviewSource(book: book, epub: epub, totalChapters: structure.spineCount, isExcerpt: true)
+    }
+}
+
+private struct EpubPDFPagePreviewPane: View {
+    @ObservedObject var preview: EpubPDFPreviewModel
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                pageControls
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.white)
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(Color(white: 0.82), lineWidth: 1)
+                    if preview.document != nil {
+                        PDFPagePreview(document: preview.document, pageNumber: preview.pageNumber)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    } else {
+                        Text(preview.message)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding()
+                    }
+                    if preview.isRendering {
+                        ProgressView(preview.message)
+                            .padding(10)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Text([preview.message, preview.scopeNote].compactMap { $0 }.joined(separator: " "))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(4)
+        } label: {
+            Label("正文预览", systemImage: "doc.richtext")
+        }
+    }
+
+    private var pageControls: some View {
+        HStack(spacing: 8) {
+            Text("第")
+            TextField("页码", value: $preview.pageNumber, format: .number)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 56)
+                .onSubmit(clampPage)
+            Text("页 / 共 \(max(preview.pageCount, 1)) 页")
+                .foregroundStyle(.secondary)
+            Stepper("", value: $preview.pageNumber, in: 1...max(preview.pageCount, 1))
+                .labelsHidden()
+                .disabled(preview.pageCount < 1)
+            Spacer()
+        }
+        .font(.callout)
+        .onChange(of: preview.pageNumber) { _, _ in
+            clampPage()
+        }
+    }
+
+    private func clampPage() {
+        preview.pageNumber = EpubPDFTypography.clampedPageNumber(preview.pageNumber, pageCount: preview.pageCount)
+        if preview.pageCount > 0 {
+            preview.message = "这是转换后的第 \(preview.pageNumber) 页，不是模拟文字。"
+        }
+    }
+}
+
+private struct PDFPagePreview: NSViewRepresentable {
+    let document: PDFDocument?
+    let pageNumber: Int
+
+    func makeNSView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.autoScales = true
+        view.displayMode = .singlePage
+        view.displayBox = .mediaBox
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateNSView(_ view: PDFView, context: Context) {
+        if view.document !== document {
+            view.document = document
+        }
+        guard let document, document.pageCount > 0 else { return }
+        let index = EpubPDFTypography.clampedPageNumber(pageNumber, pageCount: document.pageCount) - 1
+        if let page = document.page(at: index) {
+            view.go(to: page)
+        }
     }
 }
