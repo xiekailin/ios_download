@@ -181,6 +181,11 @@ struct XDownloaderMacApp: App {
     @State private var exportedArtifactURLs: [ArtifactSummary.ID: URL] = [:]
     @State private var artifactLoadErrorMessage: String?
     @State private var activeArtifactActionID: ArtifactSummary.ID?
+    /// 主窗口「复制文件」按钮刚复制成功的文件，用于短暂显示「✓ 已复制」。
+    @State private var recentlyCopiedArtifactID: ArtifactSummary.ID?
+    @State private var recentlyCopiedToken = 0
+    /// 最近一次由本 App 放进剪贴板的任务文件。
+    @State private var clipboardMark: MenuClipboardMark?
     @State private var retryingJobID: Job.ID?
     @State private var notifiedCompletedJobIDs: Set<Job.ID> = []
     @State private var previousJobStatuses: [Job.ID: JobStatus] = [:]
@@ -205,7 +210,7 @@ struct XDownloaderMacApp: App {
     private let fileExporter = FileExportAdapter()
     private let controller = AppController(
         apiClient: APIClient(baseURL: Self.localSettings.apiBaseURL, localSecret: Self.localSecret),
-        registrationStore: LocalRegistrationRepository(),
+        registrationStore: LocalRegistrationRepository(tokenStorage: .file),
         jobsStore: LocalMediaRepository(),
         deviceName: "Mac",
         platform: "macos",
@@ -432,7 +437,13 @@ struct XDownloaderMacApp: App {
     private func startApp() async {
         await ensureBackendConnection(reportsErrors: true)
         await controller.start(store: store)
+        let hadRegistration = store.registration != nil
         _ = await controller.refreshWechatChannelsCookieStatus(store: store)
+        // 钥匙串凭证丢失（如 App 重签名）时，start 拿不到注册信息会跳过拉取列表；
+        // 上一步会重新注册（后端随之接管旧记录），这里补拉一次，重启后记录立即可见。
+        if !hadRegistration, store.registration != nil {
+            await controller.refreshJobs(store: store)
+        }
     }
 
     private func startWechatChannelsLogin() async -> Bool {
@@ -496,8 +507,8 @@ struct XDownloaderMacApp: App {
         }
         for job in jobs where job.status == .completed && !notifiedCompletedJobIDs.contains(job.id) {
             if previousJobStatuses[job.id] != .completed {
-                sendCompletionNotification(for: job)
                 notifiedCompletedJobIDs.insert(job.id)
+                handleNewlyCompletedJob(job)
             }
         }
         previousJobStatuses = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0.status) })
@@ -518,16 +529,90 @@ struct XDownloaderMacApp: App {
         downloadActivityAssertion.update(runningJobCount: overview.runningCount)
     }
 
+    /// 菜单栏快捷下载：临时借用 draftURL 走与主窗口一致的提交流程，提交后恢复主窗口原有草稿。
+    /// 返回 nil 表示提交成功，否则返回给用户看的错误信息。
+    private func submitQuickDownload(rawURL: String, jobType: JobType) async -> String? {
+        guard !store.isLoading else {
+            return "正在处理其他请求，请稍后再试。"
+        }
+        let previousDraft = store.draftURL
+        store.draftURL = rawURL
+        let job: Job?
+        switch jobType {
+        case .audioDownload:
+            job = await controller.submitAudioDownloadURL(store: store)
+        default:
+            job = await controller.submitCurrentURL(store: store)
+        }
+        store.draftURL = previousDraft
+        guard let job else {
+            return store.errorMessage ?? "提交失败，请稍后重试。"
+        }
+        selectedJobID = job.id
+        return nil
+    }
+
     private func showMainWindow() {
         openWindow(id: "main")
         NSApp.activate(ignoringOtherApps: true)
         NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
     }
 
-    private func sendCompletionNotification(for job: Job) {
+    /// 任务刚完成时：下载类任务自动把成品文件放进剪贴板（等同点「复制文件」），再发完成通知。
+    private func handleNewlyCompletedJob(_ job: Job) {
+        Task {
+            let copiedFileName = await autoCopyCompletedArtifact(for: job)
+            sendCompletionNotification(for: job, copiedFileName: copiedFileName)
+        }
+    }
+
+    /// 返回已复制到剪贴板的文件名；无法确定唯一文件或复制失败时返回 nil，不打扰用户、不弹错误。
+    private func autoCopyCompletedArtifact(for job: Job) async -> String? {
+        guard let fileName = await copyPrimaryArtifactFile(for: job) else { return nil }
+        if visibleSelectedJob?.id == job.id {
+            artifactActionMessage = "已自动复制：\(fileName)"
+        }
+        return fileName
+    }
+
+    /// 菜单栏「最近完成」里的复制按钮：返回 nil 表示成功，否则返回错误信息。
+    private func copyJobFileFromMenu(_ job: Job) async -> String? {
+        guard await copyPrimaryArtifactFile(for: job) != nil else {
+            return "复制失败，请在主窗口中查看文件。"
+        }
+        return nil
+    }
+
+    /// 把下载/音频任务的主文件（视频优先）复制到剪贴板，成功返回文件名。
+    private func copyPrimaryArtifactFile(for job: Job) async -> String? {
+        guard job.jobType == .download || job.jobType == .audioDownload else { return nil }
+        guard let token = store.registration?.accessToken else { return nil }
+        guard let artifacts = try? await controller.listJobArtifacts(jobID: job.id, token: token) else { return nil }
+        let mediaArtifacts = artifacts.filter { $0.role == .media }
+        let preferred = job.jobType == .download ? mediaArtifacts.first(where: \.isPlayableVideo) : nil
+        guard let artifact = preferred ?? mediaArtifacts.first else { return nil }
+        let url: URL
+        if let localPath = artifact.localPath, FileManager.default.fileExists(atPath: localPath) {
+            url = URL(fileURLWithPath: localPath)
+        } else {
+            let candidates = fileExporter.existingExportCandidates(for: artifact.fileName, mimeType: artifact.mimeType, fileSize: artifact.fileSize)
+            guard candidates.count == 1, let candidate = candidates.first else { return nil }
+            url = candidate
+        }
+        guard fileExporter.copyFileToPasteboard(url) else { return nil }
+        clipboardMark = MenuClipboardMark(jobID: job.id, changeCount: NSPasteboard.general.changeCount)
+        return artifact.fileName
+    }
+
+    private func sendCompletionNotification(for job: Job, copiedFileName: String? = nil) {
         let content = UNMutableNotificationContent()
-        content.title = "素材已保存"
-        content.body = "打开 XDownloader 查看和操作文件。"
+        if let copiedFileName {
+            content.title = "下载完成，已复制文件"
+            content.body = "\(copiedFileName) 已在剪贴板，可直接粘贴发送。"
+        } else {
+            content.title = "素材已保存"
+            content.body = "打开 XDownloader 查看和操作文件。"
+        }
         content.sound = .default
         let request = UNNotificationRequest(identifier: "xdl-completed-\(job.id)", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request)
@@ -633,9 +718,23 @@ struct XDownloaderMacApp: App {
             guard let url = localURL(for: artifact) else { return }
             if fileExporter.copyFileToPasteboard(url) {
                 artifactActionMessage = "已复制：\(artifact.fileName)"
+                clipboardMark = MenuClipboardMark(jobID: artifact.jobID, changeCount: NSPasteboard.general.changeCount)
+                flashCopiedState(for: artifact.id)
             } else {
                 store.setError("复制文件失败，请重试。")
             }
+        }
+    }
+
+    /// 「复制文件」按钮原地变成「✓ 已复制」，1.5 秒后恢复。
+    private func flashCopiedState(for artifactID: ArtifactSummary.ID) {
+        recentlyCopiedToken += 1
+        let token = recentlyCopiedToken
+        withAnimation(.snappy(duration: 0.25)) { recentlyCopiedArtifactID = artifactID }
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            guard token == recentlyCopiedToken else { return }
+            withAnimation(.snappy(duration: 0.25)) { recentlyCopiedArtifactID = nil }
         }
     }
 
@@ -1212,9 +1311,14 @@ struct XDownloaderMacApp: App {
             Button {
                 copyArtifactFile(artifact)
             } label: {
-                Label("复制文件", systemImage: "doc.on.doc")
+                let isCopied = recentlyCopiedArtifactID == artifact.id
+                Label(isCopied ? "已复制" : "复制文件", systemImage: isCopied ? "checkmark" : "doc.on.doc")
+                    .contentTransition(.symbolEffect(.replace))
+                    .id(isCopied)
+                    .transition(.menuBlurFade)
             }
             .buttonStyle(.bordered)
+            .tint(recentlyCopiedArtifactID == artifact.id ? .green : nil)
             .disabled(activeArtifactActionID != nil)
             Button {
                 revealArtifactInFinder(artifact)
@@ -2425,35 +2529,26 @@ struct XDownloaderMacApp: App {
         }
 
         MenuBarExtra {
-            Text(menuBarTitle)
-            if systemQueueOverview.runningCount > 0 {
-                Text("正在处理 \(systemQueueOverview.runningCount) 个任务")
-            }
-            if systemQueueOverview.queuedCount > 0 {
-                Text("排队 \(systemQueueOverview.queuedCount) 个任务")
-            }
-            if systemQueueOverview.pausedCount > 0 {
-                Text("暂停 \(systemQueueOverview.pausedCount) 个任务")
-            }
-            Divider()
-            Button("打开主窗口") {
-                showMainWindow()
-            }
-            Button("刷新素材库") {
-                Task { await controller.refreshJobs(store: store) }
-            }
-            .disabled(store.isLoading)
-            Button("重新检测后端") {
-                Task { await refreshBackendHealth(startIfNeeded: true) }
-            }
-            Divider()
-            Button("退出 XDownloader") {
-                NSApp.terminate(nil)
-            }
+            MenuBarQuickDownloadView(
+                title: menuBarTitle,
+                runningCount: systemQueueOverview.runningCount,
+                queuedCount: systemQueueOverview.queuedCount,
+                pausedCount: systemQueueOverview.pausedCount,
+                isBackendUnhealthy: store.backendHealthStatus == .unhealthy,
+                isRefreshing: store.isLoading,
+                jobs: store.jobs,
+                clipboardMark: clipboardMark,
+                submit: submitQuickDownload,
+                copyJobFile: copyJobFileFromMenu,
+                showMainWindow: showMainWindow,
+                refreshJobs: { Task { await controller.refreshJobs(store: store) } },
+                recheckBackend: { Task { await refreshBackendHealth(startIfNeeded: true) } },
+                quit: { NSApp.terminate(nil) }
+            )
         } label: {
             Label(menuBarTitle, systemImage: menuBarSystemImage)
         }
-        .menuBarExtraStyle(.menu)
+        .menuBarExtraStyle(.window)
 
         Settings {
             MacDownloadPerformanceSettingsView(
@@ -2464,6 +2559,701 @@ struct XDownloaderMacApp: App {
                 resetToBalanced: resetDownloadPerformanceSettings,
                 restartBackend: restartBackendForCurrentSettings
             )
+        }
+    }
+}
+
+struct MenuClipboardMark: Equatable {
+    let jobID: Job.ID
+    let changeCount: Int
+}
+
+/// 菜单栏弹出的小窗口：粘贴链接即可直接下载，展示进行中/最近完成的任务，并保留原菜单的常用操作。
+/// 交互动效参考：按钮原地变形、数字滚动、出错抖动、列表项在分组间滑动、文字模糊淡入淡出。
+private struct MenuBarQuickDownloadView: View {
+    let title: String
+    let runningCount: Int
+    let queuedCount: Int
+    let pausedCount: Int
+    let isBackendUnhealthy: Bool
+    let isRefreshing: Bool
+    let jobs: [Job]
+    /// 最近一次由本 App 放进剪贴板的任务文件；剪贴板之后被改过则不再标记。
+    let clipboardMark: MenuClipboardMark?
+    let submit: (String, JobType) async -> String?
+    /// 复制任务的成品文件；返回 nil 表示成功，否则为错误信息。
+    let copyJobFile: (Job) async -> String?
+    let showMainWindow: () -> Void
+    let refreshJobs: () -> Void
+    let recheckBackend: () -> Void
+    let quit: () -> Void
+
+    private enum SubmitPhase: Equatable {
+        case idle
+        case submitting
+        case success
+    }
+
+    private static let maxActiveRows = 4
+    private static let maxRecentRows = 3
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var rowNamespace
+    @State private var urlText = ""
+    @State private var jobType: JobType = .download
+    @State private var phase: SubmitPhase = .idle
+    @State private var phaseToken = 0
+    @State private var resultMessage: String?
+    @State private var resultIsError = false
+    @State private var shakeTrigger: CGFloat = 0
+    @State private var isRecentExpanded = true
+    /// 本次运行内已成功提交的链接，用于提示“这是旧链接”。
+    @State private var submittedURLs: Set<String> = []
+    @State private var hostWindow: NSWindow?
+    /// 每次打开小窗口递增，促使视图重新读取剪贴板状态（NSPasteboard 本身不可观察）。
+    @State private var presentationTick = 0
+    @FocusState private var isURLFieldFocused: Bool
+
+    private var trimmedURL: String {
+        urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isAlreadySubmitted: Bool {
+        !trimmedURL.isEmpty && submittedURLs.contains(trimmedURL)
+    }
+
+    private var clipboardJobID: Job.ID? {
+        _ = presentationTick
+        guard let clipboardMark, clipboardMark.changeCount == NSPasteboard.general.changeCount else { return nil }
+        return clipboardMark.jobID
+    }
+
+    /// 进行中的任务：正在处理 → 排队 → 暂停，同组内先提交的在前（与实际执行顺序一致）。
+    private var activeJobs: [Job] {
+        func laneRank(_ job: Job) -> Int {
+            switch JobQueueLane.lane(for: job.status) {
+            case .running: 0
+            case .queued: 1
+            case .paused: 2
+            case nil: 3
+            }
+        }
+        return jobs.filter { !$0.status.isTerminal }
+            .sorted { lhs, rhs in
+                let l = laneRank(lhs), r = laneRank(rhs)
+                return l != r ? l < r : lhs.createdAt < rhs.createdAt
+            }
+    }
+
+    private var recentJobs: [Job] {
+        jobs.filter { $0.status.isTerminal && $0.jobType != .audioSeparation }
+            .sorted { ($0.finishedAt ?? $0.updatedAt) > ($1.finishedAt ?? $1.updatedAt) }
+            .prefix(Self.maxRecentRows)
+            .map { $0 }
+    }
+
+    /// 只在任务增删或状态变化时触发列表布局动画；进度变化由行内单独做动画。
+    private var listAnimationKey: [String] {
+        activeJobs.prefix(Self.maxActiveRows).map { "a:\($0.id):\($0.status.rawValue)" }
+            + recentJobs.map { "r:\($0.id):\($0.status.rawValue)" }
+            + ["e:\(isRecentExpanded)"]
+    }
+
+    private func motion(_ animation: Animation) -> Animation? {
+        reduceMotion ? nil : animation
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header
+            downloadForm
+            jobSections
+            Divider()
+            actionRows
+        }
+        .padding(12)
+        .frame(width: 320)
+        .animation(motion(.spring(response: 0.42, dampingFraction: 0.86)), value: listAnimationKey)
+        .background(MenuBarWindowAccessor(window: $hostWindow))
+        .onAppear(perform: refreshForPresentation)
+        // 菜单栏小窗口关闭后视图状态会保留，onAppear 不一定每次触发，所以以窗口成为 key 作为“又打开了一次”的信号。
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            guard let hostWindow, (note.object as? NSWindow) === hostWindow else { return }
+            refreshForPresentation()
+        }
+    }
+
+    // MARK: 头部
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.headline)
+                .contentTransition(.numericText())
+                .animation(motion(.snappy), value: title)
+            let summary = queueSummary
+            if !summary.isEmpty {
+                Text(summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
+                    .animation(motion(.snappy), value: summary)
+                    .transition(.menuBlurFade)
+            }
+        }
+    }
+
+    private var queueSummary: String {
+        var parts: [String] = []
+        if runningCount > 0 { parts.append("正在处理 \(runningCount)") }
+        if queuedCount > 0 { parts.append("排队 \(queuedCount)") }
+        if pausedCount > 0 { parts.append("暂停 \(pausedCount)") }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: 输入与提交
+
+    private var downloadForm: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                TextField("粘贴分享链接", text: $urlText)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($isURLFieldFocused)
+                    .onSubmit(startDownload)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.red.opacity(resultIsError && resultMessage != nil ? 0.8 : 0), lineWidth: 1.5)
+                            .allowsHitTesting(false)
+                    }
+                    .modifier(MenuShakeEffect(animatableData: shakeTrigger))
+                if !urlText.isEmpty {
+                    Button {
+                        withAnimation(motion(.snappy(duration: 0.2))) {
+                            urlText = ""
+                            resultMessage = nil
+                        }
+                        isURLFieldFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("清空")
+                    .accessibilityLabel("清空链接")
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+                }
+                Button {
+                    pasteFromClipboard()
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                }
+                .help("从剪贴板粘贴")
+                .accessibilityLabel("从剪贴板粘贴")
+            }
+            .animation(motion(.snappy(duration: 0.2)), value: urlText.isEmpty)
+
+            HStack(spacing: 8) {
+                Picker("类型", selection: $jobType) {
+                    Text("视频").tag(JobType.download)
+                    Text("仅音频").tag(JobType.audioDownload)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 140)
+                Spacer()
+                submitButton
+            }
+
+            Group {
+                if isBackendUnhealthy {
+                    messageText("后端未连接，请先重新检测后端。", color: .red)
+                } else if let resultMessage {
+                    messageText(resultMessage, color: resultIsError ? .red : .secondary)
+                        .id(resultMessage)
+                }
+                if isAlreadySubmitted, phase == .idle {
+                    messageText("这个链接刚才已经提交过，确认要再下载一次再点下载。", color: .orange)
+                }
+            }
+            .animation(motion(.easeOut(duration: 0.22)), value: resultMessage)
+            .animation(motion(.easeOut(duration: 0.22)), value: isAlreadySubmitted)
+        }
+    }
+
+    private func messageText(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(color)
+            .lineLimit(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .transition(.menuBlurFade)
+    }
+
+    private var submitButton: some View {
+        Button(action: startDownload) {
+            ZStack {
+                switch phase {
+                case .idle:
+                    Text("下载")
+                        .transition(.menuBlurFade)
+                case .submitting:
+                    HStack(spacing: 5) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("提交中")
+                    }
+                    .transition(.menuBlurFade)
+                case .success:
+                    Label("已加入", systemImage: "checkmark")
+                        .transition(.menuBlurFade)
+                }
+            }
+            .frame(minWidth: 52)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(phase == .success ? .green : .accentColor)
+        .keyboardShortcut(.defaultAction)
+        .disabled(phase == .submitting || (phase == .idle && (trimmedURL.isEmpty || isBackendUnhealthy)))
+        .animation(motion(.snappy(duration: 0.28)), value: phase)
+    }
+
+    // MARK: 任务列表
+
+    @ViewBuilder
+    private var jobSections: some View {
+        let visibleActive = Array(activeJobs.prefix(Self.maxActiveRows))
+        let recent = recentJobs
+        if !visibleActive.isEmpty || !recent.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                if !visibleActive.isEmpty {
+                    sectionTitle("进行中", count: activeJobs.count)
+                    ForEach(visibleActive) { job in
+                        MenuBarActiveJobRow(job: job)
+                            .matchedGeometryEffect(id: job.id, in: rowNamespace)
+                            .transition(.menuRowInsert)
+                    }
+                    if activeJobs.count > visibleActive.count {
+                        Text("还有 \(activeJobs.count - visibleActive.count) 个任务，在主窗口查看")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 8)
+                    }
+                }
+                if !recent.isEmpty {
+                    recentHeader
+                    if isRecentExpanded {
+                        ForEach(recent) { job in
+                            MenuBarRecentJobRow(
+                                job: job,
+                                isOnClipboard: job.id == clipboardJobID,
+                                copy: { await copyJobFile(job) }
+                            )
+                            .matchedGeometryEffect(id: job.id, in: rowNamespace)
+                            .transition(.menuRowInsert)
+                        }
+                    }
+                }
+            }
+            .transition(.menuBlurFade)
+        }
+    }
+
+    private func sectionTitle(_ text: String, count: Int) -> some View {
+        HStack(spacing: 4) {
+            Text(text)
+            Text("\(count)")
+                .contentTransition(.numericText(value: Double(count)))
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
+        .padding(.top, 2)
+    }
+
+    private var recentHeader: some View {
+        Button {
+            withAnimation(motion(.spring(response: 0.35, dampingFraction: 0.85))) {
+                isRecentExpanded.toggle()
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text("最近完成")
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .rotationEffect(.degrees(isRecentExpanded ? 90 : 0))
+                Spacer()
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.top, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isRecentExpanded ? "收起最近完成" : "展开最近完成")
+    }
+
+    // MARK: 常用操作
+
+    private var actionRows: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            MenuBarActionRow(title: "打开主窗口", systemImage: "macwindow", action: showMainWindow)
+            MenuBarActionRow(title: "刷新素材库", systemImage: "arrow.clockwise", action: refreshJobs)
+                .disabled(isRefreshing)
+            MenuBarActionRow(title: "重新检测后端", systemImage: "stethoscope", action: recheckBackend)
+            Divider()
+                .padding(.vertical, 2)
+            MenuBarActionRow(title: "退出 XDownloader", systemImage: "power", action: quit)
+        }
+    }
+
+    // MARK: 行为
+
+    private func startDownload() {
+        let rawURL = trimmedURL
+        guard phase == .idle, !rawURL.isEmpty, !isBackendUnhealthy else { return }
+        phaseToken += 1
+        let token = phaseToken
+        phase = .submitting
+        resultMessage = nil
+        Task {
+            let error = await submit(rawURL, jobType)
+            guard token == phaseToken else { return }
+            if let error {
+                phase = .idle
+                resultIsError = true
+                resultMessage = error
+                shake()
+            } else {
+                submittedURLs.insert(rawURL)
+                resultIsError = false
+                resultMessage = "已加入下载队列，下载完成后会自动复制文件。"
+                if trimmedURL == rawURL { urlText = "" }
+                phase = .success
+                // 成功态停留片刻再恢复，形成「下载 → 提交中 → ✓ 已加入 → 下载」的完整反馈。
+                try? await Task.sleep(for: .seconds(1.6))
+                if token == phaseToken, phase == .success {
+                    phase = .idle
+                }
+            }
+        }
+    }
+
+    private func shake() {
+        guard !reduceMotion else { return }
+        withAnimation(.linear(duration: 0.42)) {
+            shakeTrigger += 1
+        }
+    }
+
+    private func clipboardSupportedURL() -> String? {
+        guard let text = NSPasteboard.general.string(forType: .string) else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if AppController.isValidSupportedSourceURL(trimmed) {
+            return trimmed
+        }
+        return ClipboardURLExtractor.firstSupportedURL(in: text)
+    }
+
+    /// 每次打开小窗口时调用：不自动读剪贴板，只清掉已提交过的旧链接和上次的结果提示。
+    private func refreshForPresentation() {
+        presentationTick += 1
+        isURLFieldFocused = true
+        guard phase != .submitting else { return }
+        if isAlreadySubmitted {
+            urlText = ""
+        }
+        resultMessage = nil
+        resultIsError = false
+    }
+
+    private func pasteFromClipboard() {
+        if let url = clipboardSupportedURL() {
+            urlText = url
+            resultIsError = false
+            resultMessage = nil
+        } else {
+            resultIsError = true
+            resultMessage = "剪贴板中没有受支持的链接。"
+            shake()
+        }
+    }
+}
+
+/// 进行中任务：进度条平滑增长，百分比数字滚动。
+private struct MenuBarActiveJobRow: View {
+    let job: Job
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: MacNativeStyle.statusSymbol(job.status))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(MacNativeStyle.statusColor(job.status))
+                .frame(width: 16)
+                .contentTransition(.symbolEffect(.replace))
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(job.mediaTitle ?? job.sourceURL)
+                        .font(.callout)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Text(job.progressText)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .contentTransition(.numericText(value: job.progressFraction))
+                }
+                MenuProgressBar(
+                    fraction: job.progressFraction,
+                    color: MacNativeStyle.statusColor(job.status)
+                )
+                HStack(spacing: 4) {
+                    Text(job.status.presentationTitle)
+                        .contentTransition(.interpolate)
+                    if let speed = job.speedText {
+                        Text("·")
+                        Text(speed)
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.045)))
+        .animation(reduceMotion ? nil : .smooth(duration: 0.5), value: job.progressFraction)
+        .animation(reduceMotion ? nil : .snappy, value: job.status)
+    }
+}
+
+/// 最近完成的任务：「复制」按钮原地变成「✓ 已复制」，失败时抖动并提示原因。
+private struct MenuBarRecentJobRow: View {
+    let job: Job
+    let isOnClipboard: Bool
+    let copy: () async -> String?
+
+    private enum CopyPhase: Equatable {
+        case idle
+        case copying
+        case copied
+        case failed
+    }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var copyPhase: CopyPhase = .idle
+    @State private var copyToken = 0
+    @State private var shakeTrigger: CGFloat = 0
+    @State private var failureMessage: String?
+    @State private var isHovering = false
+
+    private var canCopy: Bool {
+        job.status == .completed
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: MacNativeStyle.statusSymbol(job.status))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(MacNativeStyle.statusColor(job.status))
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(job.mediaTitle ?? job.sourceURL)
+                    .font(.callout)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Group {
+                    if let failureMessage {
+                        Text(failureMessage)
+                            .foregroundStyle(.red)
+                    } else if job.status == .completed {
+                        Text(isOnClipboard ? "在剪贴板，可直接粘贴" : job.jobType.presentationTitle)
+                            .foregroundStyle(isOnClipboard ? Color.green : Color.secondary)
+                    } else {
+                        Text(job.userMessage ?? job.status.presentationTitle)
+                            .foregroundStyle(.red)
+                    }
+                }
+                .font(.caption2)
+                .lineLimit(1)
+                .transition(.menuBlurFade)
+                .id("\(failureMessage ?? "")-\(isOnClipboard)")
+            }
+            Spacer(minLength: 4)
+            if canCopy {
+                copyButton
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(Color.primary.opacity(isHovering ? 0.07 : 0.03))
+        )
+        .modifier(MenuShakeEffect(animatableData: shakeTrigger))
+        .onHover { hovering in
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { isHovering = hovering }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: failureMessage)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: isOnClipboard)
+    }
+
+    private var copyButton: some View {
+        Button(action: performCopy) {
+            ZStack {
+                switch copyPhase {
+                case .idle, .failed:
+                    Label("复制", systemImage: "doc.on.doc")
+                        .transition(.menuBlurFade)
+                case .copying:
+                    ProgressView()
+                        .controlSize(.mini)
+                        .transition(.menuBlurFade)
+                case .copied:
+                    Label("已复制", systemImage: "checkmark")
+                        .transition(.menuBlurFade)
+                }
+            }
+            .font(.caption)
+            .frame(minWidth: 58)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .tint(copyPhase == .copied ? .green : nil)
+        .disabled(copyPhase == .copying)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: copyPhase)
+        .accessibilityLabel(copyPhase == .copied ? "已复制" : "复制文件")
+    }
+
+    private func performCopy() {
+        guard copyPhase != .copying else { return }
+        copyToken += 1
+        let token = copyToken
+        copyPhase = .copying
+        failureMessage = nil
+        Task {
+            let error = await copy()
+            guard token == copyToken else { return }
+            if let error {
+                copyPhase = .failed
+                failureMessage = error
+                if !reduceMotion {
+                    withAnimation(.linear(duration: 0.42)) { shakeTrigger += 1 }
+                }
+            } else {
+                copyPhase = .copied
+                try? await Task.sleep(for: .seconds(1.5))
+                if token == copyToken, copyPhase == .copied {
+                    copyPhase = .idle
+                }
+            }
+        }
+    }
+}
+
+/// 自绘进度条：宽度变化可被动画平滑插值。
+private struct MenuProgressBar: View {
+    let fraction: Double
+    let color: Color
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.primary.opacity(0.08))
+                Capsule()
+                    .fill(color)
+                    .frame(width: max(4, proxy.size.width * min(max(fraction, 0), 1)))
+            }
+        }
+        .frame(height: 4)
+        .accessibilityElement()
+        .accessibilityLabel("进度")
+        .accessibilityValue("\(Int((min(max(fraction, 0), 1) * 100).rounded()))%")
+    }
+}
+
+/// 左右抖动：animatableData 每增加 1 抖动一轮，用于输入错误等反馈。
+private struct MenuShakeEffect: GeometryEffect {
+    var travel: CGFloat = 5
+    var animatableData: CGFloat
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        ProjectionTransform(CGAffineTransform(translationX: travel * sin(animatableData * .pi * 4), y: 0))
+    }
+}
+
+private struct MenuBlurFadeModifier: ViewModifier {
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .blur(radius: isActive ? 4 : 0)
+            .opacity(isActive ? 0 : 1)
+    }
+}
+
+private extension AnyTransition {
+    /// 模糊 + 淡入淡出，用于文字和按钮内容的原地替换。
+    static var menuBlurFade: AnyTransition {
+        .modifier(active: MenuBlurFadeModifier(isActive: true), identity: MenuBlurFadeModifier(isActive: false))
+    }
+
+    /// 列表行出现时从上方轻微滑入，消失时缩小淡出。
+    static var menuRowInsert: AnyTransition {
+        .asymmetric(
+            insertion: .move(edge: .top).combined(with: .opacity).combined(with: menuBlurFade),
+            removal: .scale(scale: 0.96).combined(with: .opacity)
+        )
+    }
+}
+
+/// 取得承载 SwiftUI 视图的 NSWindow，用来只响应菜单栏小窗口自身的 key 事件。
+private struct MenuBarWindowAccessor: NSViewRepresentable {
+    @Binding var window: NSWindow?
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { window = view.window }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if window !== nsView.window {
+            DispatchQueue.main.async { window = nsView.window }
+        }
+    }
+}
+
+private struct MenuBarActionRow: View {
+    let title: String
+    let systemImage: String
+    let action: () -> Void
+    @State private var isHovering = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .frame(width: 18)
+                Text(title)
+            }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
+                .background(
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(isHovering && isEnabled ? Color.accentColor.opacity(0.18) : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(isEnabled ? Color.primary : Color.secondary)
+        .onHover { hovering in
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) { isHovering = hovering }
         }
     }
 }
