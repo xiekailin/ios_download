@@ -6,10 +6,10 @@ from datetime import timedelta
 from app.core.config import Settings
 from app.core.errors import AuthenticationError, AuthorizationError, TooManyRequestsAppError
 from app.core.security import generate_token, hash_token
-from app.domain.models import Device
+from app.domain.models import Device, Platform
 from app.schemas.devices import RegisterDeviceRequest
 from app.services.database import utc_now
-from app.services.repositories import DeviceRepository, RegisterAttemptRepository
+from app.services.repositories import DeviceRepository, JobRepository, RegisterAttemptRepository
 
 
 @dataclass(slots=True)
@@ -34,10 +34,12 @@ class DeviceService:
         settings: Settings,
         repository: DeviceRepository,
         register_limiter: RegisterRateLimiter,
+        job_repository: JobRepository | None = None,
     ) -> None:
         self._settings = settings
         self._repository = repository
         self._register_limiter = register_limiter
+        self._job_repository = job_repository
 
     def register(self, payload: RegisterDeviceRequest, *, client_key: str) -> tuple[Device, str]:
         self._register_limiter.check(client_key)
@@ -52,6 +54,9 @@ class DeviceService:
             app_version=payload.app_version,
             token_hash=hash_token(token),
         )
+        # 本机后端只服务这一台 Mac：重新注册（凭证丢失、App 重签名等）后接管旧设备的记录，避免“重启后记录消失”。
+        if self._job_repository is not None and not self._settings.cloud_mode and device.platform == Platform.MACOS:
+            self._job_repository.adopt_jobs_from_other_devices(device.id, platform=Platform.MACOS)
         return device, token
 
     def authenticate(self, token: str) -> Device:

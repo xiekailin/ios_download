@@ -16,6 +16,7 @@ from app.services.artifacts import ArtifactService
 from app.services.database import Database
 from app.services.devices import DeviceService, RegisterRateLimiter
 from app.services.jobs import BackgroundJobRunner, JobService
+from app.services.library_sync import LocalLibrarySync
 from app.services.repositories import ArtifactRepository, DeviceRepository, JobEventRepository, JobRepository, RegisterAttemptRepository
 from app.services.youtube_channel_scan import YouTubeChannelScanService
 from app.services.wechat_channels_browser_login import WechatChannelsBrowserLoginService
@@ -110,6 +111,7 @@ def build_container() -> AppContainer:
         job_event_repository,
         settings,
         selector,
+        library_sync=LocalLibrarySync(settings, job_repository, artifact_repository, download_worker),
     )
     wechat_article_repository = WechatArticleRepository(database)
     wechat_article_collector = WechatArticleCollector(settings)
@@ -120,6 +122,7 @@ def build_container() -> AppContainer:
             settings,
             device_repository,
             RegisterRateLimiter(settings, register_attempt_repository),
+            job_repository=job_repository,
         ),
         job_service=job_service,
         artifact_service=ArtifactService(settings, artifact_repository, job_repository),

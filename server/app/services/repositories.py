@@ -411,6 +411,79 @@ class JobRepository:
             conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
             conn.commit()
 
+    def list_all(self) -> list[Job]:
+        with self._database.connection() as conn:
+            rows = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC").fetchall()
+        return [_row_to_job(row) for row in rows]
+
+    def adopt_jobs_from_other_devices(self, device_id: str, *, platform: Platform) -> int:
+        """把同平台其他设备名下的任务转给 device_id，并同步更新去重键。
+
+        本机模式下 App 重新注册（例如重签名后钥匙串凭证读不到）会得到新设备，
+        不转移的话旧记录虽在数据库里却再也看不到。与现有活动任务去重键冲突的行跳过（OR IGNORE）。
+        """
+        with self._database.connection() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE OR IGNORE jobs
+                SET device_id = ?, dedupe_key = ? || ':' || job_type || ':' || normalized_url
+                WHERE device_id IN (SELECT id FROM devices WHERE platform = ? AND id != ?)
+                """,
+                (device_id, device_id, platform.value, device_id),
+            )
+            conn.commit()
+            return cursor.rowcount
+
+    def create_imported(
+        self,
+        *,
+        device_id: str,
+        source_url: str,
+        job_type: JobType,
+        media_title: str | None,
+        created_at: datetime,
+    ) -> Job:
+        """为下载目录里已存在、但没有记录的文件补一条已完成任务（不会进入下载队列）。"""
+        job_id = str(uuid.uuid4())
+        created_text = created_at.isoformat()
+        with self._database.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    id, device_id, source_url, normalized_url, job_type, dedupe_key, is_active, provider, status, progress, priority,
+                    downloaded_bytes, total_bytes, speed_bytes_per_sec, eta_seconds,
+                    error_code, error_message, user_message, media_title, author_handle,
+                    thumbnail_url, artifact_id, selected_quality, created_at, updated_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 'local-import', ?, 100, 0, NULL, NULL, NULL, NULL,
+                          NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    device_id,
+                    source_url,
+                    source_url,
+                    job_type.value,
+                    f"{device_id}:{job_type.value}:{source_url}:{job_id}",
+                    JobStatus.COMPLETED.value,
+                    media_title,
+                    created_text,
+                    utc_now().isoformat(),
+                    created_text,
+                ),
+            )
+            conn.commit()
+        job = self.get(job_id)
+        assert job is not None
+        return job
+
+    def attach_artifact(self, job_id: str, artifact_id: str, *, file_size: int) -> None:
+        with self._database.connection() as conn:
+            conn.execute(
+                "UPDATE jobs SET artifact_id = ?, downloaded_bytes = ?, total_bytes = ?, updated_at = ? WHERE id = ?",
+                (artifact_id, file_size, file_size, utc_now().isoformat(), job_id),
+            )
+            conn.commit()
+
 
 class JobEventRepository:
     def __init__(self, database: Database) -> None:
@@ -532,6 +605,11 @@ class ArtifactRepository:
         with self._database.connection() as conn:
             row = conn.execute("SELECT * FROM artifacts WHERE id = ?", (artifact_id,)).fetchone()
         return _row_to_artifact(row) if row else None
+
+    def list_all(self) -> list[Artifact]:
+        with self._database.connection() as conn:
+            rows = conn.execute("SELECT * FROM artifacts ORDER BY created_at ASC").fetchall()
+        return [_row_to_artifact(row) for row in rows]
 
     def list_for_job(self, job_id: str) -> list[Artifact]:
         with self._database.connection() as conn:

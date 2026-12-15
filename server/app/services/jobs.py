@@ -13,6 +13,7 @@ from app.core.config import Settings
 from app.core.errors import ConflictAppError, NotFoundAppError
 from app.domain.models import Device, Job, JobEvent, JobStatus, JobType, Platform
 from app.extractors.selector import ProviderSelector
+from app.services.library_sync import LocalLibrarySync
 from app.services.repositories import ArtifactRepository, JobEventRepository, JobRepository
 from app.services.url_tools import normalize_extraction_source_url, normalize_source_url
 from app.workers.download_job_worker import DownloadJobWorker
@@ -164,6 +165,7 @@ class JobService:
         events: JobEventRepository,
         settings: Settings,
         selector: ProviderSelector | None = None,
+        library_sync: LocalLibrarySync | None = None,
     ) -> None:
         self._repository = repository
         self._runner = runner
@@ -171,6 +173,7 @@ class JobService:
         self._events = events
         self._settings = settings
         self._selector = selector
+        self._library_sync = library_sync
         self._queue_wakeup_stop = threading.Event()
         self._queue_wakeup_thread: threading.Thread | None = None
         if hasattr(self._runner, "set_on_job_finished"):
@@ -338,6 +341,8 @@ class JobService:
         return True
 
     def list_for_device(self, device: Device) -> list[Job]:
+        if self._library_sync is not None:
+            self._library_sync.sync(device)
         return self._repository.list_for_device(device.id)
 
     def get_owned(self, job_id: str, device: Device) -> Job:
