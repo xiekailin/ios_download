@@ -37,6 +37,18 @@ _ARTIFACT_WHITESPACE_RE = re.compile(r"\s+")
 _BEST_MP4_FORMAT_SELECTOR = "bestvideo*[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo*+bestaudio/best"
 _FAST_MP4_FORMAT_SELECTOR = "best[ext=mp4]/bestvideo*[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
 _COMPATIBLE_FORMAT_SELECTOR = "best/bestvideo*+bestaudio/bestaudio/best"
+# YouTube 的“最佳画质”常是 AV1/VP9 + Opus（只能封装成 webm，微信/QuickTime 兼容性差），
+# 因此优先 H.264(avc1) + AAC(m4a) 的分离流，再逐级回退。
+_YOUTUBE_MP4_FORMAT_SELECTOR = (
+    "bestvideo*[vcodec^=avc1]+bestaudio[ext=m4a]/best[ext=mp4][vcodec^=avc1]"
+    "/bestvideo*[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo*+bestaudio/best"
+)
+# 视频下载统一交付 mp4；这些容器在下载时直接改为合并成 mp4。
+_VIDEO_CONTAINER_EXTENSIONS = frozenset({"mp4", "mov", "webm"})
+# 无需转码即可放进 mp4 并被主流播放器/聊天软件直接播放的编码。
+_SHAREABLE_VIDEO_CODECS = frozenset({"h264", "hevc"})
+_SHAREABLE_AUDIO_CODECS = frozenset({"aac", "mp3"})
+_SHAREABLE_MP4_TIMEOUT_SECONDS = 1800
 _ARIA2C_DEFAULT_DOWNLOADER_ARGS = "aria2c:-x 8 -s 8 -k 1M"
 _ALLOWED_ARTIFACT_EXTENSIONS = frozenset({"mp4", "mov", "webm", "m4a", "mp3", "jpg", "jpeg", "png", "webp", "gif"})
 _PROGRESS_UPDATE_INTERVAL_SECONDS = 0.5
@@ -213,11 +225,26 @@ class DownloadJobWorker:
                     merge_started_at = time.monotonic()
                     artifact_path = self._extract_mp3(job_id=job_id, title=extracted.title, source_path=artifact_path)
                     phase_timings_ms["merge"] = self._elapsed_ms(merge_started_at)
+            if job.job_type == JobType.DOWNLOAD and self._normalize_extension(artifact_path.suffix) in _VIDEO_CONTAINER_EXTENSIONS:
+                convert_started_at = time.monotonic()
+                shareable_path = self._ensure_shareable_mp4(
+                    job_id,
+                    artifact_path,
+                    title=extracted.title,
+                    author_handle=extracted.author_handle,
+                    provider=extracted.provider,
+                )
+                if shareable_path is None:
+                    self._cleanup_file(artifact_path)
+                    return
+                if shareable_path != artifact_path:
+                    artifact_path = shareable_path
+                    phase_timings_ms["merge"] = phase_timings_ms.get("merge", 0) + self._elapsed_ms(convert_started_at)
             store_started_at = time.monotonic()
             current = self._jobs.get(job_id)
             if not self._transition_status_with_event(
                 job_id,
-                from_statuses={JobStatus.DOWNLOADING},
+                from_statuses={JobStatus.DOWNLOADING, JobStatus.MUXING},
                 to_status=JobStatus.STORING,
                 progress=90,
                 provider=extracted.provider,
@@ -883,6 +910,94 @@ class DownloadJobWorker:
             error_text = self._delegate_error_message(captured_output_lines) or "yt-dlp delegated download failed"
             raise DownloadAppError(ytdlp_safe_error_text(error_text), ytdlp_user_message(error_text))
 
+    def _ensure_shareable_mp4(
+        self,
+        job_id: str,
+        source_path: Path,
+        *,
+        title: str | None,
+        author_handle: str | None,
+        provider: str | None,
+    ) -> Path | None:
+        """保证视频是可直接分享的 mp4（H.264/HEVC + AAC/MP3）。
+
+        已符合则原样返回；编码兼容但容器不是 mp4 时只做无损重封装；AV1/VP9 等则转码为 H.264 + AAC。
+        转换失败时保留原文件（记录警告），不让整个下载失败。任务在转换期间被取消时返回 None。
+        """
+        details = self._probe_media_details(source_path)
+        video_codec = details.get("video_codec")
+        if not isinstance(video_codec, str):
+            return source_path
+        audio_codec = details.get("audio_codec") if isinstance(details.get("audio_codec"), str) else None
+        video_ok = video_codec.lower() in _SHAREABLE_VIDEO_CODECS
+        audio_ok = audio_codec is None or audio_codec.lower() in _SHAREABLE_AUDIO_CODECS
+        if source_path.suffix.lower() == ".mp4" and video_ok and audio_ok:
+            return source_path
+
+        needs_transcode = not video_ok
+        message = "正在转换为通用 MP4（H.264）" if needs_transcode else "正在封装为 MP4"
+        current = self._jobs.get(job_id)
+        if not self._transition_status_with_event(
+            job_id,
+            from_statuses={JobStatus.DOWNLOADING},
+            to_status=JobStatus.MUXING,
+            progress=85,
+            provider=provider,
+            downloaded_bytes=current.downloaded_bytes if current else None,
+            total_bytes=current.total_bytes if current else None,
+            speed_bytes_per_sec=None,
+            eta_seconds=None,
+            message=message,
+        ):
+            return None
+
+        output_path = self._settings.artifacts_dir / f"{job_id}.shareable.mp4"
+        command = self._shareable_mp4_command(source_path, output_path, copy_video=video_ok, copy_audio=audio_ok)
+        try:
+            subprocess.run(command, capture_output=True, text=True, check=True, timeout=_SHAREABLE_MP4_TIMEOUT_SECONDS)
+            if not output_path.is_file() or output_path.stat().st_size == 0:
+                raise DownloadAppError("shareable mp4 conversion produced no output")
+            if output_path.stat().st_size > self._settings.download_max_bytes:
+                raise DownloadAppError("shareable mp4 exceeds size limit")
+        except (FileNotFoundError, subprocess.TimeoutExpired, subprocess.CalledProcessError, DownloadAppError, OSError):
+            logger.warning("shareable mp4 conversion failed job_id=%s path=%s", job_id, source_path, exc_info=True)
+            self._cleanup_file(output_path)
+            self._jobs.create_event(
+                job_id,
+                level="warning",
+                event_type="strategy",
+                message=f"转换 MP4 失败，已保留原始 {source_path.suffix.lstrip('.').upper()} 文件",
+            )
+            return source_path
+
+        final_path = self._finalize_delegate_artifact(output_path, title=title, author_handle=author_handle, fallback=job_id)
+        self._cleanup_file(source_path)
+        return final_path
+
+    def _shareable_mp4_command(self, source_path: Path, output_path: Path, *, copy_video: bool, copy_audio: bool) -> list[str]:
+        video_args = ["-c:v", "copy"] if copy_video else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
+        audio_args = ["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-b:a", "160k"]
+        return [
+            self._settings.ffmpeg_binary,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            str(self._settings.ffmpeg_threads),
+            "-i",
+            str(source_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            *video_args,
+            *audio_args,
+            "-movflags",
+            "+faststart",
+            "-y",
+            str(output_path),
+        ]
+
     def _extract_mp3(self, *, job_id: str, title: str | None, source_path: Path) -> Path:
         output_path = self._artifact_output_dir(JobType.AUDIO_DOWNLOAD) / f"{job_id}.audio.mp3"
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1203,6 +1318,9 @@ class DownloadJobWorker:
         if audio_only:
             return ["-f", "bestaudio/best", "-x", "--audio-format", "mp3"]
         normalized_ext = self._normalize_extension(ext)
+        if normalized_ext in _VIDEO_CONTAINER_EXTENSIONS:
+            # 元数据里的扩展名只代表平台默认最佳格式（如 YouTube 的 webm），产品上视频统一交付 mp4。
+            normalized_ext = "mp4"
         strategy = self._delegate_format_strategy(
             source_url=source_url,
             ext=normalized_ext,
@@ -1210,7 +1328,9 @@ class DownloadJobWorker:
         )
         if normalized_ext == "mp4" and strategy == "speed":
             return ["-f", _FAST_MP4_FORMAT_SELECTOR, "--merge-output-format", "mp4"]
-        if normalized_ext == "mp4" and (strategy == "quality" or detect_source_platform(source_url) in {"x", "youtube"}):
+        if normalized_ext == "mp4" and detect_source_platform(source_url) == "youtube":
+            return ["-f", _YOUTUBE_MP4_FORMAT_SELECTOR, "--merge-output-format", "mp4"]
+        if normalized_ext == "mp4" and (strategy == "quality" or detect_source_platform(source_url) == "x"):
             return ["-f", _BEST_MP4_FORMAT_SELECTOR, "--merge-output-format", "mp4"]
         return ["--merge-output-format", normalized_ext]
 
@@ -1219,7 +1339,8 @@ class DownloadJobWorker:
         if selected_strategy is not None:
             return selected_strategy
         strategy = self._settings.ytdlp_format_strategy
-        if strategy == "adaptive" and ext == "mp4" and detect_source_platform(source_url) in {"x", "bilibili", "youtube", "pipixia"}:
+        # YouTube 的单文件 mp4 只有 360p，自适应模式下不走“速度优先”，改用 H.264 分离流保证清晰度。
+        if strategy == "adaptive" and ext == "mp4" and detect_source_platform(source_url) in {"x", "bilibili", "pipixia"}:
             return "speed"
         return strategy
 

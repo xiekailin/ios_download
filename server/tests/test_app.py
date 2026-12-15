@@ -5650,7 +5650,8 @@ class AppTests(unittest.TestCase):
         self.assertIn("-f", command)
         self.assertEqual(
             command[command.index("-f") + 1],
-            "bestvideo*[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo*+bestaudio/best",
+            "bestvideo*[vcodec^=avc1]+bestaudio[ext=m4a]/best[ext=mp4][vcodec^=avc1]"
+            "/bestvideo*[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo*+bestaudio/best",
         )
         self.assertEqual(command[command.index("--merge-output-format") + 1], "mp4")
         updated = self.container.job_service._repository.get(job.id)
