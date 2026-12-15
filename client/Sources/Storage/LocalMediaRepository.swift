@@ -24,7 +24,7 @@ public actor LocalMediaRepository: JobsStore {
     }
 
     public func loadJobs() throws -> [Job] {
-        guard FileManager.default.fileExists(atPath: storageURL.path()) else {
+        guard FileManager.default.fileExists(atPath: storageURL.path(percentEncoded: false)) else {
             return []
         }
         let data = try Data(contentsOf: storageURL)

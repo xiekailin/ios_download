@@ -89,3 +89,16 @@ import Testing
     #expect(loadedCloud.localBackendSecret.isEmpty)
     #expect(cloudAttributes[.posixPermissions] as? Int == 0o600)
 }
+
+/// 回归：设置文件位于含空格的 “Application Support” 时也必须能读回，否则每次启动都会被默认值覆盖。
+@Test func localAppSettingsRepositoryLoadsFromDirectoryWithSpaces() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: "xdl settings \(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let repository = LocalAppSettingsRepository(storageURL: directory.appending(path: "xdownloader_settings.json"))
+    let settings = AppSettings(localBackendSecret: "secret-with-space-dir")
+
+    try repository.saveSettings(settings)
+
+    #expect(repository.hasSavedSettings)
+    #expect(try repository.loadSettings() == settings)
+}

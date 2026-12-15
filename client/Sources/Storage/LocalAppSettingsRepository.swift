@@ -13,7 +13,7 @@ public struct LocalAppSettingsRepository {
     }
 
     public var hasSavedSettings: Bool {
-        FileManager.default.fileExists(atPath: storageURL.path())
+        FileManager.default.fileExists(atPath: storageURL.path(percentEncoded: false))
     }
 
     public func loadSettings() throws -> AppSettings {
